@@ -1,0 +1,49 @@
+{
+  "_note": "通用示例 profile（占位路径）。真实项目 profile 放项目侧 产线/_project_data/，不进能力仓库。",
+  "project": "example",
+  "runTag": "demo_",
+  "runsDir": "D:/path/to/prodline/runs",
+  "timeoutSec": 14400,
+
+  "paths": {
+    "python": "D:/path/to/ComfyUI/venv/Scripts/python.exe",
+    "comfyuiDir": "D:/path/to/ComfyUI",
+    "v41Script": "D:/path/to/ComfyUI/v41_drama.py",
+    "comfyuiUrl": "http://127.0.0.1:8188",
+    "ffmpeg": "D:/path/to/ffmpeg.exe",
+    "storyboard": "D:/path/to/ComfyUI/storyboard_xxx_ep1.json",
+    "shotsDir": "D:/path/to/ComfyUI/output/v41drama_sr",
+    "audioDir": "D:/path/to/ComfyUI/output/v41_drama/audio",
+    "mixedAudio": "D:/path/to/ComfyUI/output/v41_drama/xxx_narration_full.wav",
+    "expectedFinal": "D:/path/to/final/xxx_ep1.mp4",
+    "charRefsDir": "D:/path/to/project/角色图库/doubao",
+    "finalOutDir": "D:/path/to/project/成片/EP1"
+  },
+
+  "video": { "fps": 16, "expectResolution": "720x1248", "toleranceSec": 0.5 },
+
+  "workflow": {
+    "stages": [
+      { "id": "gen",        "action": "v41.gen",  "args": { "start": 1 } },
+      { "id": "g1",         "action": "gates.shotDurations",
+        "args": { "shotsDir": "@paths.shotsDir", "shotsPrefix": "sr", "shotsSuffix": ".mp4",
+                   "storyboard": "@paths.storyboard", "fps": 16 },
+        "waits": ["stage.gen.done"] },
+      { "id": "audio",      "action": "v41.audio", "waits": ["gate.g1.recorded"] },
+      { "id": "g2",         "action": "gates.audioSegments",
+        "args": { "audioDir": "@paths.audioDir", "patterns": ["^nar[0-9]+[.]mp3$", "^dlg[0-9]+[.]mp3$"],
+                   "expectedCount": 12, "freshMinutes": 720, "requireTag": false, "runTag": "demo_" },
+        "waits": ["stage.audio.done"] },
+      { "id": "final",      "action": "v41.final", "waits": ["stage.g2.done"] },
+      { "id": "g3",         "action": "gates.final",
+        "args": { "video": "@paths.expectedFinal", "audio": "@paths.mixedAudio",
+                   "ffmpeg": "@paths.ffmpeg", "toleranceSec": 0.5,
+                   "expectResolution": "720x1248", "storyboard": "@paths.storyboard",
+                   "charRefsDir": "@paths.charRefsDir", "requireWhisper": false },
+        "waits": ["stage.final.done"] },
+      { "id": "archive",    "action": "archive.copy",
+        "args": { "from": "@paths.expectedFinal", "toDir": "@paths.finalOutDir", "name": "EP1_v2.mp4" },
+        "waits": ["stage.g3.done"] }
+    ]
+  }
+}

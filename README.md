@@ -1,0 +1,111 @@
+# prodline-java —— 事件驱动的产线工作流（能力插件化）
+
+> 把散落的能力收拢成**可插拔插件 + 项目级 profile + 事件通知驱动的工作流**。
+> 内核用现成的 [cordis4j](https://github.com/1na-ko/cordis4j)（MIT，JDK21，零第三方依赖）。
+> **不动现有产线**：Python 脚本（v41_drama.py 等）原样保留，本产线只做编排与门禁。
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│ 项目 profile（产线/_project_data/prodline-ep1.json）             │
+│   路径 / runTag / 规格 / 门禁阈值 / workflow.stages(事件等待关系) │
+└──────────────┬─────────────────────────────────────────────────┘
+               ▼
+┌─ kernel ────────────────────────────────┐  ┌─ workflow ──────────────────────────┐
+│ CapabilityLoader（拓扑排序/失败隔离）    │  │ WorkflowEngine（事件通知驱动状态机）  │
+│ EventBus（单线程分发,通配订阅,线程断言）  │◄─│ Ledger（意图先落/结果后补/异常判定）  │
+│ CapabilityContext（cordis4j 服务容器）   │  └─────────────────────────────────────┘
+└──────────────┬──────────────────────────┘
+               ▼ capability 插件（一个能力 = 一个类）
+   ledger │ exec │ v41(包装现有Python产线) │ gates(G1/G2/G3) │ archive
+```
+
+## 目录
+
+```
+prodline-java/
+├── build.sh / build.cmd        编译 + 跑自检（改了必须实跑）
+├── lib/cordis4j-core-0.4.2.jar 内核
+├── profiles/example-ep.json    通用示例 profile（占位路径）
+├── src/prodline/
+│   ├── Main.java               CLI: list / selftest / doctor / run / verify
+│   ├── kernel/                 装载器 / 事件总线 / 上下文 / 插件接口
+│   ├── workflow/               工作流引擎 / 台账
+│   ├── plugins/                能力插件（ledger/exec/v41/gates/archive）
+│   ├── selftest/SelfTest.java  11 项自检（零 GPU/零网络/零子进程）
+│   └── util/                   Json(手写) / Proc(ffmpeg 实测/MD5)
+```
+
+## 三分钟上手
+
+```bash
+# 1) 编译并自检（任何改动后必须重跑；11 项全绿才许用）
+bash build.sh
+
+# 2) 看有哪些能力
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main list
+
+# 3) 项目配置体检（路径/服务是否就位）
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main doctor --profile <项目>/产线/_project_data/prodline-ep1.json
+
+# 4) 跑一次工作流（会触发真实 GPU 生产！）
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main run --profile <...>/prodline-ep1.json
+#    断点续跑: --fromStage audio（之前的 stage 记 assumed-pass）或 --skip gen,g1
+
+# 5) 交付前总闸（不达标不得交付——EP1 v1 的教训）
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main verify --profile <...> --runDir <runsDir>/<runId>
+```
+
+## 工作流怎么配（项目侧，一份 JSON）
+
+每个 stage 四要素：`id` / `action`（能力插件注册的 action）/ `args` / `waits`（等待的事件）。
+**事件通知驱动**：引擎在每个 stage 通过后发 `stage.<id>.done`（失败发 `stage.<id>.failed`），
+下游 stage 的 `waits` 写 `["stage.gen.done"]` 即被事件唤醒——没有硬编码顺序。
+action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`），别的 stage 等它即可。
+
+- `args` 里写 `"@paths.shotsDir"` 可引用 profile.paths（同一份路径只存一处）；
+- `optional: true` 的 stage 失败 → 降级 SKIP 继续跑（台账留痕）；
+- 自定义 stage 不用写 Java：用 `exec` 插件 `{"action":"exec.run","args":{"cmd":[...],"expectExists":[...]}}`；
+- 新能力 = 新写一个 `Capability` 实现加进 Main 的清单（一个能力一个类，互不影响）。
+
+## 门禁（58 号文档 §4 的落地）
+
+| 门禁 | action | 拦什么 |
+|---|---|---|
+| G1 | `gates.shotDurations` | 逐镜实测时长落台账（缺镜文件 FAIL；偏差>15% 记账不拦） |
+| G2 | `gates.audioSegments` | 音段数量/新旧/命名（旧残留必现形——EP1 音轨混入旧剧声的教训） |
+| G3 | `gates.final` | 成片硬门禁：音画时长差≤tolerance、分辨率、字幕存在、**素材版本戳**（分镜表+角色定妆照 md5，防"旧脸进成片"复发）、whisper 台词比对（可选，requireWhisper=true 时缺转写=FAIL） |
+
+**素材版本戳**：首次 G3 通过后，把台账里的 `assetStamp` 回填进 profile 的
+`workflow.stages[g3].args.expectedAssetStamp`；此后任何定妆照/分镜表变动都会被 G3 拦下。
+
+## 内核纪律（为什么这样设计）
+
+1. **fail-closed**：能力装配失败不开工、门禁失败不出片、台账 ABSENT/坏行不读成"没问题"；
+2. **意图先落、结果后补**：每个 stage 开跑前写 intent，所有分支补 result——
+   "有开始无结果"是可判定异常；重复结果、孤儿结果同报；
+3. **重复注册必报错**：action/服务重名绝不静默覆盖（行为不得依赖装载顺序）；
+4. **循环依赖直接报错**；单插件失败被隔离，依赖者连带跳过、无关者照常；
+5. **事件分发单线程**：外来线程直接 dispatch 会抛（有反向自检钉住）；
+6. **四态结论**：PASS/FAIL/SKIP/ERROR 互异，"什么都没发生"与"一切正常"长得不一样。
+
+## ⚠ 本机环境坑（重要）
+
+**这台机器的 JDK 21 被魔改**：`java.util.regex.Pattern.groupCount()` 被移除，
+且**含捕获组的正则在运行时一律匹配失败**（`(\\d+)` 这类会静默 no-match）。
+因此：产线代码全部**零捕获组**（手工解析 ffmpeg 输出/文件名）；`gates.audioSegments`
+会对传入 pattern 做手工扫描，发现捕获组直接 FAIL。SelfTest 的 T5 含反向自检。
+若换机器（正常 JDK），代码无需改动，仅守卫自动放行。
+
+## 与现有产线的关系
+
+- **不动**：`v41_drama.py`、ComfyUI、守护（boot.py）全部原样；
+- `v41` 插件只是子进程包装（`python v41_drama.py gen|audio|final` + `V41_SB` 环境变量），
+  跑前先探活 ComfyUI（fail-closed）；
+- 项目侧已有脚本（build_upload_md 等）不受影响；正文产线门禁照旧。
+
+## 已知边界
+
+- `requireTag=true`（音段命名必须带 runTag）在现有 v41 命名下会 FAIL——先保持 false，
+  等按 58 号文档 §5 升级产物命名后打开；
+- whisper 比对需要先离线生成转写 txt（ComfyUI-Whisper 节点或 CLI），产线不代跑；
+- 字幕烧录/1080×1920 升格仍由现有 v41 后续步骤承担，G3 只做核验。

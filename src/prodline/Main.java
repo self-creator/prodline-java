@@ -1,0 +1,226 @@
+package prodline;
+
+import io.cordis4j.core.Contexts;
+import prodline.kernel.Capability;
+import prodline.kernel.CapabilityContext;
+import prodline.kernel.CapabilityLoader;
+import prodline.kernel.EventBus;
+import prodline.plugins.ArchivePlugin;
+import prodline.plugins.ExecPlugin;
+import prodline.plugins.GatesPlugin;
+import prodline.plugins.LedgerPlugin;
+import prodline.plugins.V41PipelinePlugin;
+import prodline.selftest.SelfTest;
+import prodline.util.Json;
+import prodline.util.Proc;
+import prodline.workflow.Ledger;
+import prodline.workflow.WorkflowEngine;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+
+/** CLI 入口：list / doctor / run / verify / selftest。 */
+public final class Main {
+
+    public static void main(String[] args) {
+        try {
+            int rc = dispatch(args);
+            System.exit(rc);
+        } catch (Exception e) {
+            System.err.println("[prodline] " + e);
+            e.printStackTrace();
+            System.exit(2);
+        }
+    }
+
+    private static int dispatch(String[] a) throws Exception {
+        if (a.length == 0) { help(); return 0; }
+        return switch (a[0]) {
+            case "list" -> list();
+            case "selftest" -> SelfTest.runAll();
+            case "doctor" -> doctor(argValue(a, "--profile"));
+            case "run" -> runCmd(a);
+            case "verify" -> verifyCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
+            default -> { help(); yield 0; }
+        };
+    }
+
+    private static String argValue(String[] a, String flag) {
+        for (int i = 0; i < a.length - 1; i++) if (flag.equals(a[i])) return a[i + 1];
+        return null;
+    }
+
+    private static boolean hasFlag(String[] a, String flag) {
+        for (String x : a) if (flag.equals(x)) return true;
+        return false;
+    }
+
+    /** 装配：内核(cordis4j) + 能力插件清单。清单失败 = 整体不开工（fail-closed）。 */
+    static CapabilityContext boot(Map<String, Object> profile, EventBus bus, Ledger ledger, Path runDir) {
+        CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, profile, runDir);
+        List<Capability> caps = List.of(
+                new LedgerPlugin(ledger),
+                new ExecPlugin(),
+                new V41PipelinePlugin(),
+                new GatesPlugin(),
+                new ArchivePlugin());
+        var results = CapabilityLoader.install(caps, ctx);
+        boolean bad = false;
+        System.out.println("── 能力装配 ──────────────────────────");
+        for (var r : results) {
+            System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
+            if (!CapabilityLoader.InstallResult.INSTALLED.equals(r.status())) bad = true;
+        }
+        System.out.println("  actions: " + ctx.actions().keySet());
+        if (bad) throw new IllegalStateException("能力装配存在失败/跳过，拒绝开工（fail-closed）");
+        return ctx;
+    }
+
+    private static int list() {
+        EventBus bus = new EventBus();
+        try {
+            Map<String, Object> emptyProfile = Map.of();
+            Ledger tmp = new Ledger(Path.of(System.getProperty("java.io.tmpdir"), "prodline-list-ledger.jsonl"));
+            CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
+            var results = CapabilityLoader.install(List.of(
+                    new LedgerPlugin(tmp), new ExecPlugin(), new V41PipelinePlugin(),
+                    new GatesPlugin(), new ArchivePlugin()), ctx);
+            System.out.println("已装配能力与 action：");
+            for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
+            System.out.println("  actions: " + ctx.actions().keySet());
+            return 0;
+        } finally {
+            bus.close();
+        }
+    }
+
+    private static int doctor(String profilePath) throws Exception {
+        if (profilePath == null) { System.err.println("用法: doctor --profile <profile.json>"); return 2; }
+        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        int bad = 0;
+        System.out.println("── doctor ────────────────────────────");
+        Map<String, Object> paths = Json.obj(profile, "paths");
+        for (var e : paths.entrySet()) {
+            String v = String.valueOf(e.getValue());
+            if (v.startsWith("http")) { // URL 不是文件路径
+                System.out.printf("  %-14s %-5s %s%n", e.getKey(), "URL", v);
+                continue;
+            }
+            Path p = Path.of(v);
+            boolean ok = Files.exists(p);
+            System.out.printf("  %-14s %-5s %s%n", e.getKey(), ok ? "OK" : "MISS", p);
+            if (!ok) bad++;
+        }
+        String url = Json.strOr(paths, "comfyuiUrl", "http://127.0.0.1:8188");
+        try {
+            var hc = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(3)).build();
+            var resp = hc.send(java.net.http.HttpRequest.newBuilder(URI(url)).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            System.out.printf("  %-14s %-5s HTTP %d%n", "comfyui", resp.statusCode() == 200 ? "OK" : "BAD", resp.statusCode());
+        } catch (Exception e) {
+            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN", "服务未启动（gen/audio/final 会 FAIL）");
+        }
+        System.out.println("── 结论: " + (bad == 0 ? "路径配置完整" : "有 " + bad + " 项路径缺失"));
+        return bad == 0 ? 0 : 1;
+    }
+
+    private static java.net.URI URI(String u) { return java.net.URI.create(u); }
+
+    private static int runCmd(String[] a) throws Exception {
+        String profilePath = argValue(a, "--profile");
+        if (profilePath == null) { System.err.println("用法: run --profile <profile.json> [--fromStage id] [--skip a,b]"); return 2; }
+        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        String runId = TimeStamp() + "-" + Integer.toHexString(ThreadLocalRandom.current().nextInt(0xFFFF));
+        Path runsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
+        Path runDir = runsRoot.resolve(runId);
+        Files.createDirectories(runDir);
+
+        List<String> skip = new ArrayList<>();
+        String from = argValue(a, "--fromStage");
+        String skipArg = argValue(a, "--skip");
+        if (skipArg != null) for (String s : skipArg.split(",")) skip.add(s.trim());
+        List<prodline.workflow.WorkflowEngine.StageDef> stages = WorkflowEngine.parseStages(profile);
+        if (from != null) {
+            boolean seen = false;
+            for (var s : stages) {
+                if (s.id().equals(from)) { seen = true; break; }
+                skip.add(s.id());
+            }
+            if (!seen) { System.err.println("--fromStage 不存在: " + from); return 2; }
+        }
+
+        EventBus bus = new EventBus();
+        WorkflowEngine eng = null;
+        try {
+            Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
+            CapabilityContext ctx = boot(profile, bus, ledger, runDir);
+            eng = new WorkflowEngine(stages, ctx.actions(), bus, ledger, runId, skip);
+            long timeout = ctx.profileLongOr("timeoutSec", 14400) + 600;
+            System.out.println("── 工作流启动 runId=" + runId + " runDir=" + runDir);
+            eng.start();
+            String outcome = eng.await(timeout);
+            System.out.println("── 工作流结束: " + outcome);
+            for (var e : eng.state().entrySet()) System.out.printf("  %-10s %s%n", e.getKey(), e.getValue());
+            List<String> anomalies = ledger.anomalies(180);
+            List<String> pending = ledger.pending(180);
+            if (!pending.isEmpty()) System.out.println("  进行中(未超宽限): " + pending);
+            if (!anomalies.isEmpty()) {
+                System.out.println("  台账异常: " + anomalies);
+                return 1;
+            }
+            return "DONE".equals(outcome) ? 0 : 1;
+        } finally {
+            if (eng != null) eng.close();
+            bus.close();
+        }
+    }
+
+    private static int verifyCmd(String profilePath, String runDirStr) throws Exception {
+        if (profilePath == null || runDirStr == null) {
+            System.err.println("用法: verify --profile <profile.json> --runDir <runs/<runId>>");
+            return 2;
+        }
+        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        Path runDir = Path.of(runDirStr);
+        Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
+        List<String> anomalies = ledger.anomalies(180);
+        Map<String, String> byStage = new java.util.LinkedHashMap<>();
+        // 逐 stage 取该 run 最新结论（可能多 run 混一个台账？不会：每 run 一个 runDir）
+        for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
+        for (var row : ledger.read().rows()) {
+            if (!"result".equals(String.valueOf(row.get("kind")))) continue;
+            byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
+        }
+        System.out.println("── verify " + runDir);
+        for (var e : byStage.entrySet()) System.out.printf("  %-10s %s%n", e.getKey(), e.getValue() == null ? "MISSING" : e.getValue());
+        if (!anomalies.isEmpty()) { System.out.println("  台账异常: " + anomalies); return 1; }
+        boolean allPass = byStage.values().stream().allMatch(s -> "PASS".equals(s) || "SKIP".equals(s));
+        System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
+        return allPass ? 0 : 1;
+    }
+
+    private static String TimeStamp() {
+        return java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(Instant.now());
+    }
+
+    private static void help() {
+        System.out.println("""
+                prodline-java —— 事件驱动产线工作流（能力插件化，包装现有产线，不动它）
+
+                用法:
+                  prodline list                                   查看已装配能力与 action
+                  prodline selftest                               内置自检（零 GPU/零网络）
+                  prodline doctor --profile <p.json>              项目配置体检
+                  prodline run --profile <p.json> [--fromStage id|--skip a,b]
+                                                                  跑一次工作流（会触发真实生产）
+                  prodline verify --profile <p.json> --runDir <runs/<runId>>
+                                                                  交付前总闸：台账+门禁结论复核
+                """);
+    }
+}

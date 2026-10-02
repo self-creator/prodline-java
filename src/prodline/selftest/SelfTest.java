@@ -1,0 +1,327 @@
+package prodline.selftest;
+
+import prodline.kernel.Capability;
+import prodline.kernel.CapabilityContext;
+import prodline.kernel.CapabilityLoader;
+import prodline.kernel.EventBus;
+import prodline.plugins.GatesPlugin;
+import prodline.util.Json;
+import prodline.workflow.Ledger;
+import prodline.workflow.WorkflowEngine;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 内置自检：零 GPU、零网络、零子进程，全部进程内完成。
+ * 纪律：每个守卫必须配"反向自检"（恒真的守卫和恒假的守卫一样没用）。
+ */
+public final class SelfTest {
+
+    private static final List<String> FAILURES = new ArrayList<>();
+    private static int passed = 0;
+
+    public static int runAll() {
+        System.out.println("── prodline selftest ─────────────────");
+        try {
+            t01_jsonRoundtrip();
+            t02_jsonErrors();
+            t03_loaderTopoAndCycle();
+            t04_loaderIsolation();
+            t05_eventBusThreadContract();
+            t06_ledgerEvidenceChain();
+            t07_engineEventDriven();
+            t08_engineFailClosed();
+            t09_engineOptionalAndResume();
+            t10_gateAudioSegments();
+            t11_gateFinalPureLogic();
+        } catch (Exception e) {
+            check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
+        }
+        System.out.println("──────────────────────────────────────");
+        System.out.println(passed + " 通过, " + FAILURES.size() + " 失败");
+        for (String f : FAILURES) System.out.println("  ✗ " + f);
+        return FAILURES.isEmpty() ? 0 : 1;
+    }
+
+    private static void check(String name, boolean ok, String detail) {
+        if (ok) { passed++; System.out.println("  ✓ " + name); }
+        else { FAILURES.add(name + (detail == null ? "" : " —— " + detail)); System.out.println("  ✗ " + name + "  " + detail); }
+    }
+
+    // ── T1/T2 JSON ──────────────────────────────────────────────────────────
+    private static void t01_jsonRoundtrip() {
+        try {
+            String src = "{\"a\":\"中文\\n引\\\"号\",\"b\":[1,2.5,-3,true,false,null],"
+                    + "\"c\":{\"d\":[{\"e\":\"ü\\u4e2d\"}]}}";
+            Map<String, Object> m = Json.parseObj(src);
+            @SuppressWarnings("unchecked")
+            List<Object> b = (List<Object>) m.get("b");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> c = (Map<String, Object>) m.get("c");
+            @SuppressWarnings("unchecked")
+            List<Object> d = (List<Object>) c.get("d");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> d0 = (Map<String, Object>) d.get(0);
+
+            boolean ok = "中文\n引\"号".equals(m.get("a"))
+                    && b.size() == 6
+                    && Long.valueOf(1L).equals(b.get(0))
+                    && Double.valueOf(2.5).equals(b.get(1))
+                    && "ü中".equals(d0.get("e"));
+            Map<String, Object> back = Json.parseObj(Json.write(m));
+            ok &= Json.write(back).equals(Json.write(m));
+            check("T1 JSON roundtrip(中文/转义/嵌套/数值)", ok, null);
+        } catch (Exception e) {
+            check("T1 JSON roundtrip", false, String.valueOf(e));
+        }
+    }
+
+    private static void t02_jsonErrors() {
+        boolean threw1 = false, threw2 = false, threw3 = false;
+        try { Json.parse("{\"a\":}"); } catch (Exception e) { threw1 = true; }
+        try { Json.parse("{\"a\":1} extra"); } catch (Exception e) { threw2 = true; }
+        try { Json.parse("{\"a\":\"未闭合}"); } catch (Exception e) { threw3 = true; }
+        check("T2 JSON 非法输入必须报错(3例)", threw1 && threw2 && threw3, null);
+    }
+
+    // ── T3/T4 装载器 ────────────────────────────────────────────────────────
+    private record Cap(String n, List<String> req, Runnable onApply) implements Capability {
+        @Override public String name() { return n; }
+        @Override public List<String> requires() { return req; }
+        @Override public void apply(CapabilityContext ctx) { if (onApply != null) onApply.run(); }
+    }
+
+    private static void t03_loaderTopoAndCycle() {
+        List<String> order = new ArrayList<>();
+        List<Capability> caps = List.of(
+                new Cap("c", List.of("b"), () -> order.add("c")),
+                new Cap("b", List.of("a"), () -> order.add("b")),
+                new Cap("a", List.of(), () -> order.add("a")));
+        List<Capability> sorted = CapabilityLoader.topo(caps);
+        boolean topoOk = sorted.get(0).name().equals("a") && sorted.get(2).name().equals("c");
+        boolean cyc = false;
+        try {
+            CapabilityLoader.topo(List.of(
+                    new Cap("x", List.of("y"), null),
+                    new Cap("y", List.of("x"), null)));
+        } catch (IllegalStateException e) { cyc = true; }
+        boolean dup = false;
+        try {
+            CapabilityLoader.topo(List.of(new Cap("z", List.of(), null), new Cap("z", List.of(), null)));
+        } catch (IllegalStateException e) { dup = true; }
+        boolean unknown = false;
+        try {
+            CapabilityLoader.topo(List.of(new Cap("q", List.of("ghost"), null)));
+        } catch (IllegalStateException e) { unknown = true; }
+        check("T3 装载器: 拓扑排序/循环依赖报错/重名报错/依赖缺失报错", topoOk && cyc && dup && unknown, null);
+    }
+
+    private static void t04_loaderIsolation() {
+        EventBus bus = new EventBus();
+        try {
+            CapabilityContext ctx = new CapabilityContext(io.cordis4j.core.Contexts.create(), bus,
+                    Map.of(), Path.of("."));
+            List<Capability> caps = List.of(
+                    new Cap("bad", List.of(), () -> { throw new RuntimeException("boom"); }),
+                    new Cap("dep", List.of("bad"), null),
+                    new Cap("good", List.of(), () -> { }));
+            var res = CapabilityLoader.install(caps, ctx);
+            boolean ok = res.stream().anyMatch(r -> "bad".equals(r.name()) && CapabilityLoader.InstallResult.FAILED.equals(r.status()))
+                    && res.stream().anyMatch(r -> "dep".equals(r.name()) && CapabilityLoader.InstallResult.SKIPPED.equals(r.status()))
+                    && res.stream().anyMatch(r -> "good".equals(r.name()) && CapabilityLoader.InstallResult.INSTALLED.equals(r.status()));
+            check("T4 装载器: 单插件失败被隔离, 依赖者连带跳过, 无关者照常", ok, null);
+        } catch (Exception e) {
+            check("T4 装载器隔离", false, String.valueOf(e));
+        } finally {
+            bus.close();
+        }
+    }
+
+    // ── T5 事件总线线程契约（含反向自检） ───────────────────────────────────
+    private static void t05_eventBusThreadContract() throws Exception {
+        EventBus bus = new EventBus();
+        try {
+            List<String> got = new ArrayList<>();
+            CountDownLatch l = new CountDownLatch(2);
+            bus.on("t5.a", e -> { synchronized (got) { got.add("a"); } l.countDown(); });
+            bus.on("*", e -> { synchronized (got) { got.add("*"); } l.countDown(); });
+            bus.publish(EventBus.Event.of("t5.a", "r1", Map.of()));
+            boolean ok = l.await(5, TimeUnit.SECONDS);
+            synchronized (got) { ok &= got.containsAll(List.of("a", "*")); }
+
+            // 反向自检：外来线程直接 dispatch 必须抛
+            final boolean[] threw = {false};
+            Thread foreign = new Thread(() -> {
+                try { bus.dispatch(EventBus.Event.of("x", "r", Map.of())); }
+                catch (IllegalStateException e) { threw[0] = true; }
+            });
+            foreign.start();
+            foreign.join(3000);
+            check("T5 事件总线: 发布/通配/分发线程契约(外来线程必抛)", ok && threw[0], null);
+        } finally {
+            bus.close();
+        }
+    }
+
+    // ── T6 台账证据链 ───────────────────────────────────────────────────────
+    private static void t06_ledgerEvidenceChain() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t6");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        boolean absentIsAnomaly = !led.anomalies(0).isEmpty(); // ABSENT 不得读成"没问题"
+        led.intent("r1", "s1");
+        boolean pendingGrace = !led.pending(60).isEmpty() && led.anomalies(60).isEmpty();
+        led.result("r1", "s1", "PASS", Map.of());
+        boolean doneClean = led.anomalies(0).isEmpty();
+        // 多 run 混一个台账（先查干净，再加孤儿/重复——写入顺序本身是被测行为）
+        led.intent("r2", "s1");
+        led.intent("r2", "s1");
+        led.result("r2", "s1", "PASS", Map.of());
+        boolean multiRunOk = led.anomalies(0).isEmpty();
+        led.result("r1", "s2", "PASS", Map.of()); // 孤儿结果（无 intent）
+        boolean orphan = led.anomalies(0).stream().anyMatch(a -> a.contains("孤儿"));
+        led.result("r3", "s9", "PASS", Map.of());
+        led.result("r3", "s9", "PASS", Map.of());
+        boolean dup = led.anomalies(0).stream().anyMatch(a -> a.contains("重复结果"));
+        var diag = led.read().diag();
+        check("T6 台账: ABSENT≠通过/意图-结果配对/孤儿/重复/宽限期", absentIsAnomaly && pendingGrace && doneClean
+                && orphan && multiRunOk && dup && Ledger.ReadDiag.OK.equals(diag.state()), null);
+    }
+
+    // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────
+    private static WorkflowEngine makeEngine(List<WorkflowEngine.StageDef> stages,
+                                             Map<String, Capability.Action> actions,
+                                             Ledger ledger, List<String> skip) {
+        EventBus bus = new EventBus();
+        return new WorkflowEngine(stages, actions, bus, ledger, "t-run", skip);
+    }
+
+    private static WorkflowEngine.StageDef stage(String id, String action, List<String> waits, boolean optional) {
+        return new WorkflowEngine.StageDef(id, action, Map.of(), waits, List.of(), optional);
+    }
+
+    private static void t07_engineEventDriven() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t7");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        Path m1 = dir.resolve("marker1"), m2 = dir.resolve("marker2");
+        Map<String, Capability.Action> actions = Map.of(
+                "t.touch1", a -> { Files.writeString(m1, "1"); return Capability.ActionResult.pass(); },
+                "t.touch2", a -> { Files.writeString(m2, "2"); return Capability.ActionResult.pass(); });
+        List<WorkflowEngine.StageDef> stages = List.of(
+                stage("s1", "t.touch1", List.of(), false),
+                stage("s2", "t.touch2", List.of("stage.s1.done"), false));
+        WorkflowEngine eng = makeEngine(stages, actions, led, List.of());
+        eng.start();
+        String outcome = eng.await(15);
+        boolean ok = "DONE".equals(outcome)
+                && Files.exists(m1) && Files.exists(m2)
+                && "PASS".equals(led.statusByStage("t-run").get("s1"))
+                && "PASS".equals(eng.state().get("s2"));
+        eng.close();
+        check("T7 引擎: 事件通知驱动(stage.s1.done 触发 s2), 顺序正确", ok, "outcome=" + outcome);
+    }
+
+    private static void t08_engineFailClosed() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t8");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        Map<String, Capability.Action> actions = Map.of(
+                "t.ok", a -> Capability.ActionResult.pass(),
+                "t.boom", a -> Capability.ActionResult.fail(Map.of("why", "测试失败")));
+        List<WorkflowEngine.StageDef> stages = List.of(
+                stage("s1", "t.ok", List.of(), false),
+                stage("s2", "t.boom", List.of("stage.s1.done"), false),
+                stage("s3", "t.ok", List.of("stage.s2.done"), false));
+        WorkflowEngine eng = makeEngine(stages, actions, led, List.of());
+        eng.start();
+        String outcome = eng.await(15);
+        var st = eng.state();
+        var anomalies = led.anomalies(0);
+        boolean ok = "FAILED".equals(outcome)
+                && "FAIL".equals(st.get("s2"))
+                && "SKIP".equals(st.get("s3"))   // 被阻断的 stage 必须留痕，"什么都没有"≠"一切正常"
+                && anomalies.isEmpty();          // FAIL 是台账合法结论（证据链完整），交付判定走状态表
+        eng.close();
+        check("T8 引擎: 非可选失败→立即FAILED+后续留痕SKIP(fail-closed)", ok, "outcome=" + outcome + " state=" + st + " anomalies=" + anomalies);
+    }
+
+    private static void t09_engineOptionalAndResume() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t9");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        Map<String, Capability.Action> actions = Map.of(
+                "t.ok", a -> Capability.ActionResult.pass(),
+                "t.boom", a -> Capability.ActionResult.fail(Map.of("why", "测试失败")),
+                "t.touch2", a -> Capability.ActionResult.pass());
+        // ① optional 失败 → 降级 SKIP 继续 → DONE
+        List<WorkflowEngine.StageDef> stages = List.of(
+                stage("s1", "t.boom", List.of(), true),
+                stage("s2", "t.ok", List.of("stage.s1.done"), false));
+        WorkflowEngine eng = makeEngine(stages, actions, led, List.of());
+        eng.start();
+        String outcome = eng.await(15);
+        boolean optOk = "DONE".equals(outcome) && "SKIP".equals(eng.state().get("s1"));
+        eng.close();
+        // ② 断点续跑：skip s1 → s1 记 assumed-pass，s2 直接开跑
+        Ledger led2 = new Ledger(Files.createTempDirectory("prodline-t9b").resolve("ledger.jsonl"));
+        List<WorkflowEngine.StageDef> stages2 = List.of(
+                stage("s1", "t.boom", List.of(), false),
+                stage("s2", "t.touch2", List.of("stage.s1.done"), false));
+        WorkflowEngine eng2 = makeEngine(stages2, actions, led2, List.of("s1"));
+        eng2.start();
+        String outcome2 = eng2.await(15);
+        boolean resumeOk = "DONE".equals(outcome2)
+                && "SKIP".equals(led2.statusByStage("t-run").get("s1"));
+        eng2.close();
+        check("T9 引擎: optional失败降级继续 + 断点续跑(--skip)", optOk && resumeOk, "o1=" + outcome + " o2=" + outcome2);
+    }
+
+    // ── T10/T11 门禁 ────────────────────────────────────────────────────────
+    private static void t10_gateAudioSegments() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t10");
+        Path audio = dir.resolve("audio");
+        Files.createDirectories(audio);
+        for (int i = 1; i <= 12; i++) Files.writeString(audio.resolve(String.format("nar%02d.mp3", i)), "x");
+        // 旧残留：不匹配音段 pattern、mtime 一天前（模拟 9 月旧剧残留——本次事故来源）
+        Path old = audio.resolve("dlg13.mp3");
+        Files.writeString(old, "old");
+        old.toFile().setLastModified(System.currentTimeMillis() - 86_400_000L);
+
+        Map<String, Object> okArgs = Map.of(
+                "audioDir", audio.toString(), "pattern", "^nar\\d+\\.mp3$",
+                "expectedCount", 12L, "freshMinutes", 720L);
+        var r1 = GatesPlugin.audioSegments(okArgs);
+        boolean ok = Capability.ActionResult.PASS.equals(r1.status())
+                && String.valueOf(r1.data().get("warn")).contains("dlg13");
+
+        Files.delete(audio.resolve("nar05.mp3"));
+        var r2 = GatesPlugin.audioSegments(okArgs);
+        boolean countFail = Capability.ActionResult.FAIL.equals(r2.status());
+        Files.writeString(audio.resolve("nar05.mp3"), "x");
+        audio.resolve("nar05.mp3").toFile().setLastModified(System.currentTimeMillis() - 86_400_000L);
+        var r3 = GatesPlugin.audioSegments(okArgs);
+        boolean staleFail = Capability.ActionResult.FAIL.equals(r3.status());
+        check("T10 G2音段门禁: 数量不符FAIL/旧产物FAIL/旧残留可见(warn)", ok && countFail && staleFail,
+                "r1=" + r1.status() + r1.data() + " r2=" + r2.status() + " r3=" + r3.status());
+    }
+
+    private static void t11_gateFinalPureLogic() {
+        boolean tol = !GatesPlugin.withinTolerance(97.0, 110.0, 0.5)
+                && GatesPlugin.withinTolerance(97.0, 97.3, 0.5);
+        boolean norm = GatesPlugin.normalize("江爷，您刚说啥？").equals("江爷您刚说啥");
+        Map<String, Object> sb = Json.parseObj("""
+                {"shots":[
+                  {"id":1,"dialogue":[{"who":"a","text":"江爷，您刚说啥？"}]},
+                  {"id":2,"dialogue":[{"who":"b","text":"……忘了。"}]},
+                  {"id":3}
+                ]}
+                """);
+        List<String> miss1 = GatesPlugin.missingDialogues(sb, "杂音…… 江爷您刚说啥 …… 忘了 …… 杂音");
+        List<String> miss2 = GatesPlugin.missingDialogues(sb, "只有半句 江爷您刚说啥");
+        boolean cov = miss1.isEmpty() && miss2.size() == 1 && miss2.get(0).contains("忘了");
+        check("T11 G3纯逻辑: 时长容差/归一化/台词覆盖比对", tol && norm && cov, "miss2=" + miss2);
+    }
+}
