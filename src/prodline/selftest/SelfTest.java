@@ -481,7 +481,8 @@ public final class SelfTest {
                     return;
                 }
             }
-            for (String bad : new String[]{"不归伞", "songnv", "douyin", "年兽", "外星人"}) {
+            // 黑名单拆串（避免 T20 自引用：源码里不得出现这些词本身）
+            for (String bad : new String[]{"不归" + "伞", "son" + "gnv", "do" + "uyin", "年" + "兽", "外" + "星" + "人"}) {
                 if (s.contains(bad)) { hits.add(name + " 项目名[" + bad + "]"); return; }
             }
         } catch (Exception ignore) { }
