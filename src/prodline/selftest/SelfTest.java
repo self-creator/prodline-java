@@ -46,6 +46,7 @@ public final class SelfTest {
             t13_edlValidation();
             t14_referenceGraph();
             t15_limitationsAndBoard();
+            t16_scaffold();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -304,6 +305,34 @@ public final class SelfTest {
         String h = Files.readString(html);
         ok &= h.contains("g3") && h.contains("本次没证明什么") && h.contains("UNVERIFIED");
         check("T15 limitations声明+HTML看板投影", ok, String.join(" | ", lims));
+    }
+
+    // ── T16 脚手架 ──────────────────────────────────────────────────────────
+    private static void t16_scaffold() throws Exception {
+        Path root = Files.createTempDirectory("prodline-t16");
+        Path repo = Files.createTempDirectory("prodline-t16-repo");
+        Files.writeString(repo.resolve("boot.py"), "BOOT");
+        var r1 = prodline.plugins.ScaffoldPlugin.dirs(Map.of("projectRoot", root.toString()));
+        boolean dirsOk = Capability.ActionResult.PASS.equals(r1.status())
+                && Files.isDirectory(root.resolve("角色卡")) && Files.isDirectory(root.resolve("产线/_project_data"));
+        var r2 = prodline.plugins.ScaffoldPlugin.keeper(Map.of(
+                "projectRoot", root.toString(), "repo", repo.toString(), "slug", "tst"));
+        boolean keeperOk = Capability.ActionResult.PASS.equals(r2.status())
+                && Boolean.TRUE.equals(r2.data().get("md5一致"))
+                && Files.exists(root.resolve("产线/_restart_service.py"))
+                && Files.exists(root.resolve("产线/_project_data/boot.json"))
+                && Files.exists(repo.resolve("tst_boot.py"))
+                && Files.exists(root.resolve("产线/tst_boot_replica.py"));
+        var r3 = prodline.plugins.ScaffoldPlugin.dirs(Map.of("projectRoot", root.toString()));
+        boolean idem = Capability.ActionResult.PASS.equals(r3.status());
+        var r4 = prodline.plugins.ScaffoldPlugin.keeper(Map.of(
+                "projectRoot", root.toString(), "repo", repo.toString(), "slug", "坏名字"));
+        boolean slugFail = Capability.ActionResult.FAIL.equals(r4.status());
+        String keeperSrc = Files.readString(root.resolve("产线/_restart_service.py"));
+        boolean srcOk = keeperSrc.contains("log_keeper") && keeperSrc.contains("REPLICAS")
+                && keeperSrc.contains("--ensure") && !keeperSrc.contains("{REPO}");
+        check("T16 脚手架: 目录树/守护三件套/md5一致/幂等/非法slug拒", dirsOk && keeperOk && idem && slugFail && srcOk,
+                "r2=" + r2.status() + r2.data());
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

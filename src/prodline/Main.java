@@ -10,6 +10,7 @@ import prodline.plugins.EditPlugin;
 import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
 import prodline.plugins.LedgerPlugin;
+import prodline.plugins.ScaffoldPlugin;
 import prodline.plugins.V41PipelinePlugin;
 import prodline.selftest.SelfTest;
 import prodline.util.Json;
@@ -49,6 +50,7 @@ public final class Main {
             case "run" -> runCmd(a);
             case "verify" -> verifyCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "board" -> boardCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
+            case "init" -> initCmd(a);
             default -> { help(); yield 0; }
         };
     }
@@ -72,6 +74,7 @@ public final class Main {
                 new V41PipelinePlugin(),
                 new GatesPlugin(),
                 new EditPlugin(),
+                new ScaffoldPlugin(),
                 new ArchivePlugin());
         var results = CapabilityLoader.install(caps, ctx);
         boolean bad = false;
@@ -93,7 +96,7 @@ public final class Main {
             CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
             var results = CapabilityLoader.install(List.of(
                     new LedgerPlugin(tmp), new ExecPlugin(), new V41PipelinePlugin(),
-                    new GatesPlugin(), new EditPlugin(), new ArchivePlugin()), ctx);
+                    new GatesPlugin(), new EditPlugin(), new ScaffoldPlugin(), new ArchivePlugin()), ctx);
             System.out.println("已装配能力与 action：");
             for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
             System.out.println("  actions: " + ctx.actions().keySet());
@@ -184,6 +187,24 @@ public final class Main {
         }
     }
 
+    /** 一条命令接入新项目：标准目录树 + 守护三件套（62号约定 §四 的通用实现）。 */
+    private static int initCmd(String[] a) {
+        String root = argValue(a, "--projectRoot");
+        String slug = argValue(a, "--slug");
+        String repo = argValue(a, "--repo");
+        if (root == null || slug == null) {
+            System.err.println("用法: init --projectRoot <项目根> --slug <ascii名> [--repo D:/project/code/h3-service-boot]");
+            return 2;
+        }
+        if (repo == null) repo = "D:/project/code/h3-service-boot";
+        var r1 = prodline.plugins.ScaffoldPlugin.dirs(Map.of("projectRoot", root));
+        System.out.println("── 目录树: " + r1.status());
+        var r2 = prodline.plugins.ScaffoldPlugin.keeper(Map.of("projectRoot", root, "repo", repo, "slug", slug));
+        System.out.println("── 守护三件套: " + r2.status());
+        for (var e : r2.data().entrySet()) System.out.println("    " + e.getKey() + " = " + e.getValue());
+        return Capability.ActionResult.PASS.equals(r1.status()) && Capability.ActionResult.PASS.equals(r2.status()) ? 0 : 1;
+    }
+
     private static int boardCmd(String profilePath, String runDirStr) throws Exception {
         if (profilePath == null || runDirStr == null) {
             System.err.println("用法: board --profile <p.json> --runDir <runs/<runId>>");
@@ -251,6 +272,8 @@ public final class Main {
                   prodline doctor --profile <p.json>              项目配置体检
                   prodline run --profile <p.json> [--fromStage id|--skip a,b]
                                                                   跑一次工作流（会触发真实生产）
+                  prodline init --projectRoot <根> --slug <ascii名> [--repo <h3-service-boot>]
+                                                                  新项目一键接入（目录树+守护三件套）
                   prodline board --profile <p.json> --runDir <runs/<runId>>
                                                                   生成静态 HTML 看板（台账投影）
                                                                   交付前总闸：台账+门禁结论复核
