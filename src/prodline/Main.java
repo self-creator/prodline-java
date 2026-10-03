@@ -6,6 +6,7 @@ import prodline.kernel.CapabilityContext;
 import prodline.kernel.CapabilityLoader;
 import prodline.kernel.EventBus;
 import prodline.plugins.ArchivePlugin;
+import prodline.plugins.EditPlugin;
 import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
 import prodline.plugins.LedgerPlugin;
@@ -69,6 +70,7 @@ public final class Main {
                 new ExecPlugin(),
                 new V41PipelinePlugin(),
                 new GatesPlugin(),
+                new EditPlugin(),
                 new ArchivePlugin());
         var results = CapabilityLoader.install(caps, ctx);
         boolean bad = false;
@@ -90,7 +92,7 @@ public final class Main {
             CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
             var results = CapabilityLoader.install(List.of(
                     new LedgerPlugin(tmp), new ExecPlugin(), new V41PipelinePlugin(),
-                    new GatesPlugin(), new ArchivePlugin()), ctx);
+                    new GatesPlugin(), new EditPlugin(), new ArchivePlugin()), ctx);
             System.out.println("已装配能力与 action：");
             for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
             System.out.println("  actions: " + ctx.actions().keySet());

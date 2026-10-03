@@ -43,6 +43,7 @@ public final class SelfTest {
             t10_gateAudioSegments();
             t11_gateFinalPureLogic();
             t12_regexEnvironmentSentinel();
+            t13_edlValidation();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -194,6 +195,39 @@ public final class SelfTest {
         var diag = led.read().diag();
         check("T6 台账: ABSENT≠通过/意图-结果配对/孤儿/重复/宽限期", absentIsAnomaly && pendingGrace && doneClean
                 && orphan && multiRunOk && dup && Ledger.ReadDiag.OK.equals(diag.state()), null);
+    }
+
+    // ── T13 剪辑单校验（引用完整性，协议借鉴 oh-story-dsh） ─────────────────
+    private static void t13_edlValidation() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t13");
+        Path clips = dir.resolve("clips");
+        Files.createDirectories(clips);
+        for (String f : new String[]{"sr01_00002.mp4", "sr02_00002.mp4", "sr03_00002.mp4"})
+            Files.writeString(clips.resolve(f), "x");
+        Path edl = dir.resolve("剪辑单.json");
+        // ① 全用 + 无未采用交代 → FAIL（用了 sr01/02，sr03 没交代）
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1},{\"shot\":2}],\"unusedShots\":[]}");
+        var r1 = prodline.plugins.EditPlugin.validateEdl(Map.of(
+                "edl", edl.toString(), "clipsDir", clips.toString(), "clipPrefix", "sr", "clipSuffix", ".mp4"));
+        boolean undeclared = Capability.ActionResult.FAIL.equals(r1.status())
+                && String.valueOf(r1.data().get("errors")).contains("未在 unusedShots 交代");
+        // ② 交代 sr03 → PASS
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1},{\"shot\":2}],\"unusedShots\":[3]}");
+        var r2 = prodline.plugins.EditPlugin.validateEdl(Map.of(
+                "edl", edl.toString(), "clipsDir", clips.toString(), "clipPrefix", "sr", "clipSuffix", ".mp4"));
+        boolean ok = Capability.ActionResult.PASS.equals(r2.status());
+        // ③ 重复镜头 → FAIL
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1},{\"shot\":1}],\"unusedShots\":[2,3]}");
+        var r3 = prodline.plugins.EditPlugin.validateEdl(Map.of(
+                "edl", edl.toString(), "clipsDir", clips.toString(), "clipPrefix", "sr", "clipSuffix", ".mp4"));
+        boolean dup = Capability.ActionResult.FAIL.equals(r3.status());
+        // ④ 用不存在的镜头 → FAIL
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1},{\"shot\":9}],\"unusedShots\":[2,3]}");
+        var r4 = prodline.plugins.EditPlugin.validateEdl(Map.of(
+                "edl", edl.toString(), "clipsDir", clips.toString(), "clipPrefix", "sr", "clipSuffix", ".mp4"));
+        boolean missing = Capability.ActionResult.FAIL.equals(r4.status());
+        check("T13 剪辑单: 未采用未交代FAIL/全交代PASS/重复FAIL/悬空引用FAIL", undeclared && ok && dup && missing,
+                "r1=" + r1.status() + " r2=" + r2.status() + " r3=" + r3.status() + " r4=" + r4.status());
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

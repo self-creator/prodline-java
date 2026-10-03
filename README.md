@@ -97,6 +97,25 @@ action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`）�
 SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非代码问题；换干净 JDK 对照即绿）。
 是否重装 JDK：**不必动现有 jdk-21**（prodline 已绕开全部雷区）；需要确定性时并行装 Adoptium JDK 到新目录做对照实验，勿覆盖。
 
+## edit 插件：剪辑单文件化（59 号报告 §5-⑤ 落地）
+
+拼接顺序不再硬编码——项目侧一份《剪辑单.json》驱动 `edit.assemble`：
+
+```json
+{
+  "episode": "EP1",
+  "接镜匹配": "无",
+  "clips": [ { "shot": 1, "src": "EP001-SC001" }, { "shot": 2 }, ... ],
+  "unusedShots": []
+}
+```
+
+规则（协议借鉴 oh-story-dsh /short-drama-edit 0.1.7）：
+- 素材镜头**要么进 clips、要么在 `unusedShots` 交代**，两都不是 → FAIL（"没用上的必须写明"）；
+- 镜头重复 / 悬空引用（用了不存在的镜头号）→ FAIL；
+- `edit.assemble` = 校验 → **重编码拼接**（`-c copy` 丢时间戳，禁用）→ 与混音轨 mux → 成片；
+- 纯校验用 `edit.validateEdl`（可单独挂在 gen 之后当 G4 的一部分）。
+
 ## 与现有产线的关系
 
 - **不动**：`v41_drama.py`、ComfyUI、守护（boot.py）全部原样；
