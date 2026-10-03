@@ -97,6 +97,18 @@ action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`）�
 SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非代码问题；换干净 JDK 对照即绿）。
 是否重装 JDK：**不必动现有 jdk-21**（prodline 已绕开全部雷区）；需要确定性时并行装 Adoptium JDK 到新目录做对照实验，勿覆盖。
 
+## 门禁一览（G0–G4，全部可单测，见 SelfTest）
+
+| 门禁 | action | 拦什么 | 时机 |
+|---|---|---|---|
+| **G0** | `gates.storyboard` | 分镜质量与素材齐备：角色锚点空/缺 visual/frames<=0/缺 visualBasis(协议v2)/**角色卡·场景库缺图** | **gen 之前**（风险前移：不烧卡先拦） |
+| G1 | `gates.shotDurations` | 逐镜实测时长落台账（缺文件才拦） | gen 后 |
+| G4 | `gates.referenceGraph` | 引用合法性：重复 id/悬空角色/越镜/未声明场景 | gen 后 |
+| G2 | `gates.audioSegments` | 音段数量/新旧/未打标残留 | audio 后 |
+| G3 | `gates.final` | 成片硬门禁：音画差/分辨率/字幕/素材版本戳/whisper | 交付前 |
+
+G0 输出 `storyboardStamp`（分镜 md5），与 G3 的素材版本戳同一思路：**gen 吃的分镜必须和验收时一致**。
+
 ## edit 插件：剪辑单文件化（59 号报告 §5-⑤ 落地）
 
 拼接顺序不再硬编码——项目侧一份《剪辑单.json》驱动 `edit.assemble`：

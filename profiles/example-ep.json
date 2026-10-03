@@ -4,7 +4,6 @@
   "runTag": "demo_",
   "runsDir": "D:/path/to/prodline/runs",
   "timeoutSec": 14400,
-
   "paths": {
     "python": "D:/path/to/ComfyUI/venv/Scripts/python.exe",
     "comfyuiDir": "D:/path/to/ComfyUI",
@@ -17,45 +16,153 @@
     "mixedAudio": "D:/path/to/ComfyUI/output/v41_drama/xxx_narration_full.wav",
     "expectedFinal": "D:/path/to/final/xxx_ep1.mp4",
     "charRefsDir": "D:/path/to/project/角色图库/doubao",
+    "charCardDir": "D:/path/to/project/角色卡",
+    "sceneLibDir": "D:/path/to/project/场景库",
     "finalOutDir": "D:/path/to/project/成片/EP1",
     "audioOutDir": "D:/path/to/project/配音/EP1"
   },
-
-  "video": { "fps": 16, "expectResolution": "720x1248", "toleranceSec": 0.5 },
-
+  "video": {
+    "fps": 16,
+    "expectResolution": "720x1248",
+    "toleranceSec": 0.5
+  },
   "workflow": {
     "stages": [
-      { "id": "gen",        "action": "v41.gen",  "args": { "start": 1 } },
-      { "id": "g1",         "action": "gates.shotDurations",
-        "args": { "shotsDir": "@paths.shotsDir", "shotsPrefix": "sr", "shotsSuffix": ".mp4",
-                   "storyboard": "@paths.storyboard", "fps": 16 },
-        "waits": ["stage.gen.done"] },
-      { "id": "g4", "action": "gates.referenceGraph",
-        "args": { "storyboard": "@paths.storyboard", "edl": "D:/project/novel/不归伞-男频版/产线/_project_data/剪辑单-ep1.json" },
-        "waits": ["stage.g1.done"] },
-      { "id": "audio",      "action": "v41.audio", "waits": ["gate.g1.recorded"] },
-      { "id": "g2",         "action": "gates.audioSegments",
-        "args": { "audioDir": "@paths.audioDir", "segments": [{"prefix": "nar", "suffix": ".mp3"}, {"prefix": "dlg", "suffix": ".mp3"}],
-                   "expectedCount": 12, "freshMinutes": 720, "requireTag": false, "runTag": "demo_" },
-        "waits": ["stage.audio.done"] },
-      { "id": "final",      "action": "edit.assemble",
-        "args": { "edl": "D:/path/to/project/产线/_project_data/剪辑单-ep1.json",
-                   "clipsDir": "@paths.shotsDir", "clipPrefix": "sr", "clipSuffix": ".mp4",
-                   "audio": "@paths.mixedAudio", "ffmpeg": "@paths.ffmpeg",
-                   "out": "@paths.expectedFinal" },
-        "waits": ["stage.g2.done"] },
-      { "id": "g3",         "action": "gates.final",
-        "args": { "video": "@paths.expectedFinal", "audio": "@paths.mixedAudio",
-                   "ffmpeg": "@paths.ffmpeg", "toleranceSec": 0.5,
-                   "expectResolution": "720x1248", "storyboard": "@paths.storyboard",
-                   "charRefsDir": "@paths.charRefsDir", "requireWhisper": false },
-        "waits": ["stage.final.done"] },
-      { "id": "archive",    "action": "archive.copy",
-        "args": { "from": "@paths.expectedFinal", "toDir": "@paths.finalOutDir", "name": "EP1_v2.mp4" },
-        "waits": ["stage.g3.done"] },
-      { "id": "archive_audio", "action": "archive.copy",
-        "args": { "from": "@paths.mixedAudio", "toDir": "@paths.audioOutDir", "name": "EP1_混音.wav" },
-        "waits": ["stage.archive.done"] }
+      {
+        "id": "g0",
+        "action": "gates.storyboard",
+        "args": {
+          "storyboard": "@paths.storyboard",
+          "charsDir": "@paths.charCardDir",
+          "scenesDir": "@paths.sceneLibDir",
+          "requireVisualBasis": true
+        },
+        "_note": "G0 分镜前置门禁(59号§5-②风险前移): 锚点齐备/visual与frames/visualBasis/角色卡场景图实存——不进 gen 就拦",
+        "waits": []
+      },
+      {
+        "id": "gen",
+        "action": "v41.gen",
+        "args": {
+          "start": 1
+        },
+        "waits": [
+          "stage.g0.done"
+        ]
+      },
+      {
+        "id": "g1",
+        "action": "gates.shotDurations",
+        "args": {
+          "shotsDir": "@paths.shotsDir",
+          "shotsPrefix": "sr",
+          "shotsSuffix": ".mp4",
+          "storyboard": "@paths.storyboard",
+          "fps": 16
+        },
+        "waits": [
+          "stage.gen.done"
+        ]
+      },
+      {
+        "id": "g4",
+        "action": "gates.referenceGraph",
+        "args": {
+          "storyboard": "@paths.storyboard",
+          "edl": "D:/project/novel/不归伞-男频版/产线/_project_data/剪辑单-ep1.json"
+        },
+        "waits": [
+          "stage.g1.done"
+        ]
+      },
+      {
+        "id": "audio",
+        "action": "v41.audio",
+        "waits": [
+          "gate.g1.recorded"
+        ]
+      },
+      {
+        "id": "g2",
+        "action": "gates.audioSegments",
+        "args": {
+          "audioDir": "@paths.audioDir",
+          "segments": [
+            {
+              "prefix": "nar",
+              "suffix": ".mp3"
+            },
+            {
+              "prefix": "dlg",
+              "suffix": ".mp3"
+            }
+          ],
+          "expectedCount": 12,
+          "freshMinutes": 720,
+          "requireTag": false,
+          "runTag": "demo_"
+        },
+        "waits": [
+          "stage.audio.done"
+        ]
+      },
+      {
+        "id": "final",
+        "action": "edit.assemble",
+        "args": {
+          "edl": "D:/path/to/project/产线/_project_data/剪辑单-ep1.json",
+          "clipsDir": "@paths.shotsDir",
+          "clipPrefix": "sr",
+          "clipSuffix": ".mp4",
+          "audio": "@paths.mixedAudio",
+          "ffmpeg": "@paths.ffmpeg",
+          "out": "@paths.expectedFinal"
+        },
+        "waits": [
+          "stage.g2.done"
+        ]
+      },
+      {
+        "id": "g3",
+        "action": "gates.final",
+        "args": {
+          "video": "@paths.expectedFinal",
+          "audio": "@paths.mixedAudio",
+          "ffmpeg": "@paths.ffmpeg",
+          "toleranceSec": 0.5,
+          "expectResolution": "720x1248",
+          "storyboard": "@paths.storyboard",
+          "charRefsDir": "@paths.charRefsDir",
+          "requireWhisper": false
+        },
+        "waits": [
+          "stage.final.done"
+        ]
+      },
+      {
+        "id": "archive",
+        "action": "archive.copy",
+        "args": {
+          "from": "@paths.expectedFinal",
+          "toDir": "@paths.finalOutDir",
+          "name": "EP1_v2.mp4"
+        },
+        "waits": [
+          "stage.g3.done"
+        ]
+      },
+      {
+        "id": "archive_audio",
+        "action": "archive.copy",
+        "args": {
+          "from": "@paths.mixedAudio",
+          "toDir": "@paths.audioOutDir",
+          "name": "EP1_混音.wav"
+        },
+        "waits": [
+          "stage.archive.done"
+        ]
+      }
     ]
   }
 }

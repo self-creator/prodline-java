@@ -1,0 +1,137 @@
+package prodline.plugins;
+
+import prodline.kernel.Capability;
+import prodline.util.Json;
+
+import java.nio.file.Files;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * G0 gates.storyboard —— 分镜前置门禁（59 号报告 §5-②"风险前移"的落地）。
+ *
+ * 分工：G4 管引用合法性（id/角色/场景/越镜——结构），本门禁管"质量与素材齐备"：
+ *   ① 锚点齐备：chars 非空且每个值非空（防"只有名字没有锚点"→ 旧脸/路人脸）
+ *   ② 每镜 visual 非空、frames>0（空镜头进了 gen 就是白烧一张卡）
+ *   ③ 协议 v2：visualBasis（视觉依据）逐镜非空（requireVisualBasis，默认 true）
+ *   ④ 素材实存：每个角色 → 角色卡/<名>.png|.jpg 实存；scenes 声明的每个 src → 场景库文件名含该 src
+ *      （素材缺失在 gen 前拦，而不是出了 16 镜才发现"路人脸"）
+ * 全零正则（本机 JDK 正则不可信，见 README）；素材实存检查即 G3 素材版本戳的"前移半"。
+ */
+public final class StoryboardGate {
+
+    public static Capability.ActionResult check(Map<String, Object> args) {
+        String sbPath = Json.str(args, "storyboard");
+        boolean requireBasis = Json.boolOr(args, "requireVisualBasis", true);
+        long framesDefault = Json.longOr(args, "framesDefault", 96);
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<String> errors = new ArrayList<>();
+
+        Map<String, Object> sb;
+        try {
+            sb = Json.parseObj(Files.readString(Path.of(sbPath)));
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "分镜表读取/解析失败: " + e));
+        }
+
+        // ① 锚点齐备
+        Map<String, Object> chars = sb.get("chars") instanceof Map<?, ?> m ? castMap(m) : Map.of();
+        if (chars.isEmpty()) {
+            errors.add("chars 为空：没有角色锚点（必然出路人脸）");
+        } else {
+            for (var e : chars.entrySet()) {
+                if (String.valueOf(e.getValue()).isBlank()) errors.add("角色锚点为空: " + e.getKey());
+            }
+        }
+
+        // ②③ 逐镜质量
+        List<Object> shots = Json.arr(sb, "shots");
+        if (shots.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "shots 为空"));
+        int i = 0;
+        for (Object o : shots) {
+            i++;
+            Map<String, Object> shot = o instanceof Map<?, ?> m ? castMap(m) : Map.of();
+            String visual = String.valueOf(shot.getOrDefault("visual", "")).trim();
+            if (visual.isEmpty()) errors.add("shot " + i + ": visual 为空");
+            if (Json.longOr(shot, "frames", framesDefault) <= 0) errors.add("shot " + i + ": frames<=0");
+            if (requireBasis && String.valueOf(shot.getOrDefault("visualBasis", "")).isBlank()) {
+                errors.add("shot " + i + ": 缺 visualBasis（60号协议v2：视觉依据必填）");
+            }
+        }
+
+        // ④ 素材实存（角色卡 / 场景库）
+        String charsDir = Json.strOr(args, "charsDir", null);
+        String scenesDir = Json.strOr(args, "scenesDir", null);
+        if (charsDir != null && !chars.isEmpty()) {
+            Path cd = Path.of(charsDir);
+            if (!Files.isDirectory(cd)) {
+                errors.add("charsDir 不存在: " + charsDir);
+            } else {
+                for (String name : chars.keySet()) {
+                    if (!hasAsset(cd, name)) errors.add("角色卡缺图: " + name + "（" + charsDir + "）");
+                }
+            }
+        }
+        List<String> scenes = new ArrayList<>();
+        for (Object o : Json.arrOr(sb, "scenes")) scenes.add(String.valueOf(o));
+        String scenesDirStr = scenesDir;
+        if (scenesDirStr != null && !scenes.isEmpty()) {
+            Path sd = Path.of(scenesDirStr);
+            if (!Files.isDirectory(sd)) {
+                errors.add("scenesDir 不存在: " + scenesDirStr);
+            } else {
+                for (String src : scenes) {
+                    if (!sceneAssetExists(sd, src)) errors.add("场景库缺图: " + src + "（文件名需含该场景ID）");
+                }
+            }
+        }
+
+        out.put("shots", i);
+        out.put("chars", chars.size());
+        if (!errors.isEmpty()) {
+            out.put("errors", errors);
+            out.put("why", "分镜前置验收未过（" + errors.size() + " 项）——风险前移：不进 gen");
+            return Capability.ActionResult.fail(out);
+        }
+        // 素材版本凭据（供 G3 比对：gen 吃的分镜必须和验收时一致）
+        out.put("storyboardStamp", md5(Path.of(sbPath)));
+        return Capability.ActionResult.pass(out);
+    }
+
+    private static boolean hasAsset(Path dir, String name) {
+        try (DirectoryStream<Path> ls = Files.newDirectoryStream(dir)) {
+            for (Path p : ls) {
+                String n = p.getFileName().toString();
+                String base = n.contains(".") ? n.substring(0, n.lastIndexOf('.')) : n;
+                if (base.equals(name)) return true;
+            }
+        } catch (Exception ignore) { }
+        return false;
+    }
+
+    private static boolean sceneAssetExists(Path dir, String src) {
+        try (DirectoryStream<Path> ls = Files.newDirectoryStream(dir)) {
+            for (Path p : ls) {
+                if (p.getFileName().toString().contains(src)) return true;
+            }
+        } catch (Exception ignore) { }
+        return false;
+    }
+
+    private static String md5(Path f) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(Files.readAllBytes(f)));
+        } catch (Exception e) {
+            return "unreadable";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castMap(Map<?, ?> m) { return (Map<String, Object>) m; }
+}

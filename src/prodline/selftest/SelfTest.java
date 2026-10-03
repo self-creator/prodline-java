@@ -47,6 +47,7 @@ public final class SelfTest {
             t14_referenceGraph();
             t15_limitationsAndBoard();
             t16_scaffold();
+            t17_storyboardGate();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -333,6 +334,46 @@ public final class SelfTest {
                 && keeperSrc.contains("--ensure") && !keeperSrc.contains("{REPO}");
         check("T16 脚手架: 目录树/守护三件套/md5一致/幂等/非法slug拒", dirsOk && keeperOk && idem && slugFail && srcOk,
                 "r2=" + r2.status() + r2.data());
+    }
+
+    // ── T17 G0 分镜前置门禁 ─────────────────────────────────────────────────
+    private static void t17_storyboardGate() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t17");
+        Path cards = dir.resolve("角色卡"); Path scenes = dir.resolve("场景库");
+        Files.createDirectories(cards); Files.createDirectories(scenes);
+        Files.writeString(cards.resolve("江逐.png"), "x");
+        Files.writeString(scenes.resolve("EP001-SC001_旧木高台.png"), "x");
+        Path sb = dir.resolve("sb.json");
+        // ① 全合格（visualBasis 齐备）
+        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\"},\"scenes\":[\"EP001-SC001\"],"
+            + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96,\"visualBasis\":\"剧本SC001\"}]}");
+        var r1 = prodline.plugins.StoryboardGate.check(Map.of(
+                "storyboard", sb.toString(), "charsDir", cards.toString(),
+                "scenesDir", scenes.toString(), "requireVisualBasis", true));
+        boolean ok = Capability.ActionResult.PASS.equals(r1.status())
+                && !String.valueOf(r1.data().get("storyboardStamp")).equals("unreadable");
+        // ② 缺 visualBasis → FAIL（协议 v2 强制）
+        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\"},\"scenes\":[\"EP001-SC001\"],"
+            + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96}]}");
+        var r2 = prodline.plugins.StoryboardGate.check(Map.of(
+                "storyboard", sb.toString(), "requireVisualBasis", true));
+        boolean basisFail = Capability.ActionResult.FAIL.equals(r2.status())
+                && String.valueOf(r2.data().get("errors")).contains("visualBasis");
+        // ③ 角色卡缺图 → FAIL（素材不齐不进 gen）
+        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\",\"柳三娘\":\"青布衣\"},\"scenes\":[\"EP001-SC001\"],"
+            + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96,\"visualBasis\":\"x\"}]}");
+        var r3 = prodline.plugins.StoryboardGate.check(Map.of(
+                "storyboard", sb.toString(), "charsDir", cards.toString(), "requireVisualBasis", true));
+        boolean assetFail = Capability.ActionResult.FAIL.equals(r3.status())
+                && String.valueOf(r3.data().get("errors")).contains("角色卡缺图: 柳三娘");
+        // ④ 锚点为空 → FAIL（旧脸根因）
+        Files.writeString(sb, "{\"chars\":{\"江逐\":\"\"},\"shots\":[{\"id\":1,\"visual\":\"雨夜\",\"frames\":96,\"visualBasis\":\"x\"}]}");
+        var r4 = prodline.plugins.StoryboardGate.check(Map.of("storyboard", sb.toString()));
+        boolean anchorFail = Capability.ActionResult.FAIL.equals(r4.status())
+                && String.valueOf(r4.data().get("errors")).contains("角色锚点为空");
+        check("T17 G0分镜前置: 全合格PASS/缺visualBasis/角色卡缺图/空锚点 均FAIL",
+                ok && basisFail && assetFail && anchorFail,
+                "r1=" + r1.status() + " r2=" + r2.status() + " r3=" + r3.status() + " r4=" + r4.status());
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────
