@@ -109,6 +109,33 @@ SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非
 
 G0 输出 `storyboardStamp`（分镜 md5），与 G3 的素材版本戳同一思路：**gen 吃的分镜必须和验收时一致**。
 
+## tomato 插件：番茄平台小说门禁（平台判据引擎化）
+
+写小说的默认工作流（项目侧 `产线/_project_data/prodline-novel.json`；换平台=复制 profile 换门禁 action，引擎不动）：
+
+```
+g_wc(字数) ─┐
+g_pol(污染) ─┼─→ upload(重建日切片) → g_quota(日额度) → reader(全本合成)
+g_hook(钩子)─┘
+```
+
+| action | 平台判据（2026-10-02 调研定案） | 失败语义 |
+|---|---|---|
+| `tomato.wordCount` | 含符口径（剔空白计数，**章标题计字**）；单章 [1000,50000]、标准 ≥2200 | FAIL |
+| `tomato.pollution` | 叙述层术语泄漏（17 词黑名单，引号内台词合法；「钩子」带上下文判据——"挂在钩子上的布"不误报）/对读者喊话；半角引号=排版卫生仅警告 | FAIL |
+| `tomato.chapterHook` | 章末钩子存在性（启发式软指标，requireHook=true 升级 FAIL） | 默认 PASS+数据 |
+| `tomato.dailyQuota` | 上传切片 ≤9500 字/份（Lv.0/1 每日额度保守值） | FAIL |
+
+E2E 实证（不归伞 79 章 / 210,278 含符）：三查 PASS → upload 28 份 → quota PASS → reader 合成；verify"全部通过（可交付）"。
+
+## scaffold 插件：新项目一键接入（62 号《项目目录约定》的通用实现）
+
+```bash
+prodline init --projectRoot "D:/project/<新项目>" --slug <ascii名>
+```
+
+一条命令生成：**标准验收目录树**（编剧/分镜/角色卡/角色库/场景库/道具定稿/配音/成片/封面/上传件/阅读件/90-归档-废弃 ＋ 产线运行态）＋ **守护三件套**（项目 `_restart_service.py`、`_project_data/boot.json`、仓库内 `<slug>_boot.py` ASCII 启动器＋项目内字节级副本）。幂等可重跑；slug 必须纯 ASCII（本机 GBK 坑）。之后用户双击生成的 `install_task_<slug>.cmd` 装巡检任务。
+
 ## edit 插件：剪辑单文件化（59 号报告 §5-⑤ 落地）
 
 拼接顺序不再硬编码——项目侧一份《剪辑单.json》驱动 `edit.assemble`：
