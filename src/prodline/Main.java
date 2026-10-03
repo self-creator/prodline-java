@@ -142,7 +142,7 @@ public final class Main {
 
     private static int runCmd(String[] a) throws Exception {
         String profilePath = argValue(a, "--profile");
-        if (profilePath == null) { System.err.println("用法: run --profile <profile.json> [--fromStage id] [--skip a,b]"); return 2; }
+        if (profilePath == null) { System.err.println("用法: run --profile <profile.json> [--fromStage id] [--only id] [--skip a,b] [--dry-run]"); return 2; }
         Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
         List<String> skip = new ArrayList<>();
         String from = argValue(a, "--fromStage");
@@ -166,6 +166,51 @@ public final class Main {
             System.out.println("[resume] " + resumeDir + "：已完成 " + doneCnt + " 个 stage（仅 PASS；"
                     + "重跑: " + rerunStages + "）");
         }
+        List<prodline.workflow.WorkflowEngine.StageDef> stages = WorkflowEngine.parseStages(profile);
+        if (from != null) {
+            boolean seen = false;
+            for (var s : stages) {
+                if (s.id().equals(from)) { seen = true; break; }
+                skip.add(s.id());
+            }
+            if (!seen) { System.err.println("--fromStage 不存在: " + from); return 2; }
+        }
+        // --only <id>：只跑该阶段（其余以 SKIP 让路，waits 链不断——flow-run 取优移植）
+        String only = argValue(a, "--only");
+        if (only != null) {
+            boolean seen = false;
+            for (var s : stages) if (s.id().equals(only)) { seen = true; break; }
+            if (!seen) { System.err.println("--only 指定的阶段不存在: " + only); return 2; }
+            for (var s : stages) if (!s.id().equals(only)) skip.add(s.id());
+        }
+        // --dry-run：零副作用演练（flow-run 取优移植）——必须在建 runDir 之前做：
+        // 不碰 runsDir、不建 runDir、不写台账，只验证动作已注册 + waits 引用存在，并打印计划。
+        if (hasFlag(a, "--dry-run")) {
+            EventBus dryBus = new EventBus();
+            CapabilityContext dryCtx = boot(profile, dryBus, new Ledger(Path.of("_dryrun_noio")), Path.of("_dryrun_noio"));
+            java.util.Set<String> ids = new java.util.LinkedHashSet<>();
+            for (var s : stages) ids.add(s.id());
+            List<String> errs = new ArrayList<>();
+            for (var s : stages) {
+                if (!dryCtx.actions().containsKey(s.action())) errs.add("动作未注册: " + s.id() + " → " + s.action());
+                for (String w : s.waits()) {
+                    if (!w.startsWith("stage.")) continue;  // 自定义事件无法静态验证（由动作运行时发出）
+                    String ref = w.substring("stage.".length());
+                    for (String suf : new String[]{".done", ".failed"})
+                        if (ref.endsWith(suf)) { ref = ref.substring(0, ref.length() - suf.length()); break; }
+                    if (!ids.contains(ref)) errs.add("waits 引用不存在的阶段: " + s.id() + " → " + w);
+                }
+            }
+            if (!errs.isEmpty()) { for (String e : errs) System.err.println("[dry-run] " + e); return 4; }
+            System.out.println("── dry-run 计划（" + stages.size() + " 阶段，零副作用） ──────");
+            for (var s : stages) {
+                String skipMark = skip.contains(s.id()) ? " [SKIP(--only/--fromStage/--resume)]" : "";
+                System.out.printf("  %-10s %-22s waits=%s%s%n", s.id(), s.action(), s.waits(), skipMark);
+            }
+            System.out.println("dry-run 通过：拓扑/动作/waits 均有效。去掉 --dry-run 实跑。");
+            return 0;
+        }
+
         String runId = TimeStamp() + "-" + Integer.toHexString(ThreadLocalRandom.current().nextInt(0xFFFF));
         if (resumeRunId != null) runId = resumeRunId;  // resume 复用原 runId（台账连续，verify 聚合不断裂）
         Path runsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
@@ -178,15 +223,6 @@ public final class Main {
                 java.nio.file.StandardOpenOption.WRITE);
         runLock = lockCh.tryLock();
         if (runLock == null) { System.err.println("[lock] 该 runDir 已有进程在跑（run.lock 被持有）: " + runDir); return 3; }
-        List<prodline.workflow.WorkflowEngine.StageDef> stages = WorkflowEngine.parseStages(profile);
-        if (from != null) {
-            boolean seen = false;
-            for (var s : stages) {
-                if (s.id().equals(from)) { seen = true; break; }
-                skip.add(s.id());
-            }
-            if (!seen) { System.err.println("--fromStage 不存在: " + from); return 2; }
-        }
 
         EventBus bus = new EventBus();
         WorkflowEngine eng = null;
@@ -320,8 +356,8 @@ public final class Main {
                   prodline list                                   查看已装配能力与 action
                   prodline selftest                               内置自检（零 GPU/零网络）
                   prodline doctor --profile <p.json>              项目配置体检
-                  prodline run --profile <p.json> [--fromStage id|--skip a,b]
-                                                                  跑一次工作流（会触发真实生产）
+                  prodline run --profile <p.json> [--fromStage id|--only id|--skip a,b|--dry-run]
+                                                                  跑一次工作流（会触发真实生产；--dry-run 零副作用演练）
                   prodline init --projectRoot <根> --slug <ascii名> --repo <守护启动器仓库>
                                                                   新项目一键接入（目录树+守护三件套）
                   prodline board --profile <p.json> --runDir <runs/<runId>>

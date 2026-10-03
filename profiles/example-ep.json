@@ -30,6 +30,19 @@
   "workflow": {
     "stages": [
       {
+        "id": "creative",
+        "action": "gates.requires",
+        "args": {
+          "requires": [
+            "@paths.storyboard",
+            "@paths.charCardDir",
+            "@paths.sceneLibDir"
+          ]
+        },
+        "_note": "创意内容包存在性检查(取优自 prodline-capability flow-run check 契约): 纯 exists 的最便宜检查放最前(风险前移)——缺任何一项列出缺失清单并拒跑后续",
+        "waits": []
+      },
+      {
         "id": "g0",
         "action": "gates.storyboard",
         "args": {
@@ -39,7 +52,9 @@
           "requireVisualBasis": true
         },
         "_note": "G0 分镜前置门禁(59号§5-②风险前移): 锚点齐备/visual与frames/visualBasis/角色卡场景图实存——不进 gen 就拦",
-        "waits": []
+        "waits": [
+          "stage.creative.done"
+        ]
       },
       {
         "id": "gen",

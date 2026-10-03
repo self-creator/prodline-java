@@ -95,6 +95,8 @@ java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main doctor --profile <项�
 # 4) 跑一次工作流（会触发真实 GPU 生产！）
 java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main run --profile <...>/prodline-ep1.json
 #    断点续跑: --fromStage audio（之前的 stage 记 assumed-pass）或 --skip gen,g1
+#    只跑一段:  --only g0（调试门禁；其余 stage 记 SKIP 让路，waits 链不断）
+#    零副作用演练: --dry-run（不建 runDir 不写台账——验证动作注册/waits 拓扑并打印计划）
 
 # 5) 交付前总闸（不达标不得交付——EP1 v1 的教训）
 java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main verify --profile <...> --runDir <runsDir>/<runId>
@@ -147,6 +149,7 @@ SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非
 | 门禁 | action | 拦什么 | 时机 |
 |---|---|---|---|
 | **G0** | `gates.storyboard` | 分镜质量与素材齐备：角色锚点空/缺 visual/frames<=0/缺 visualBasis(协议v2)/**角色卡·场景库缺图** | **gen 之前**（风险前移：不烧卡先拦） |
+| **前置** | `gates.requires` | **创意内容包存在性**（取优自 prodline-capability flow-run "check" 契约）：`requires` 列表任一路径不存在 → FAIL 并**列出全部缺失项**——最便宜的检查放工作流最前，缺剧本/分镜/角色表/定妆照一律不启动后续 | **工作流第一段** |
 | G1 | `gates.shotDurations` | 逐镜实测时长落台账（缺文件才拦） | gen 后 |
 | G4 | `gates.referenceGraph` | 引用合法性：重复 id/悬空角色/越镜/未声明场景 | gen 后 |
 | G2 | `gates.audioSegments` | 音段数量/新旧/未打标残留 | audio 后 |

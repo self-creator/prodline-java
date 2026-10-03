@@ -32,6 +32,30 @@ public final class GatesPlugin implements Capability {
         ctx.registerAction("gates.final", GatesPlugin::finalCheck);
         ctx.registerAction("gates.referenceGraph", ReferenceGraph::check);
         ctx.registerAction("gates.storyboard", StoryboardGate::check);
+        ctx.registerAction("gates.requires", GatesPlugin::requires);
+    }
+
+    // ── gates.requires 内容包存在性检查（源自 prodline-capability flow-run "check" 阶段契约，取优移植） ──
+    // args: { requires: [path, ...] }（支持 @paths.xxx 引用，引擎深替换）
+    // fail-closed：任一缺失 → FAIL 并**列出全部缺失项**——创意/素材没就绪，后续环节不启动，
+    // 绝不"跳过继续"（把"素材没就绪"静默变成"糊片交付"是 2026-10-03 首发出片事故的根因）。
+    // 定位：这是**最便宜的检查**（纯 exists），按"风险前移"放工作流最前段。
+    public static Capability.ActionResult requires(Map<String, Object> args) {
+        List<String> missing = new ArrayList<>();
+        int n = 0;
+        for (Object o : Json.arrOr(args, "requires")) {
+            String p = String.valueOf(o);
+            n++;
+            if (!Files.exists(Path.of(p))) missing.add(p);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("checked", n);
+        if (!missing.isEmpty()) {
+            out.put("missing", missing);
+            out.put("why", "内容包缺失（fail-closed——创意/素材没就绪，后续环节不启动）: " + missing);
+            return Capability.ActionResult.fail(out);
+        }
+        return Capability.ActionResult.pass(out);
     }
 
     // ── G1 逐镜时长对账 ─────────────────────────────────────────────────────

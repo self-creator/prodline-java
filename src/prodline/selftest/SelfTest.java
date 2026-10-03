@@ -497,6 +497,19 @@ public final class SelfTest {
         check("T18c tomato: UAT必检(无报告FAIL/过期FAIL/放行PASS/不放行FAIL)",
                 noReport && staleFail && passOk && notPassFail,
                 "noReport=" + noReport + " stale=" + staleFail + " pass=" + passOk + " notPass=" + notPassFail);
+        // T22 gates.requires 内容包存在性检查（flow-run "check" 契约取优移植）：齐 PASS / 缺 FAIL 列清单
+        Path req = dir.resolve("内容包"); Files.createDirectories(req);
+        Files.writeString(req.resolve("a.txt"), "x");
+        var okReq = prodline.plugins.GatesPlugin.requires(java.util.Map.of(
+                "requires", java.util.List.of(req.resolve("a.txt").toString())));
+        var badReq = prodline.plugins.GatesPlugin.requires(java.util.Map.of(
+                "requires", java.util.List.of(req.resolve("a.txt").toString(), req.resolve("不存在.txt"))));
+        boolean reqOk = Capability.ActionResult.PASS.equals(okReq.status())
+                && Capability.ActionResult.FAIL.equals(badReq.status())
+                && String.valueOf(badReq.data().get("missing")).contains("不存在.txt")
+                && String.valueOf(badReq.data().get("missing")).contains("a.txt") == false;
+        check("T22 gates.requires: 内容包齐PASS/缺FAIL并列出缺失项",
+                reqOk, "ok=" + okReq.status() + " bad=" + badReq.status() + " missing=" + badReq.data().get("missing"));
     }
 
     // ── T19 tomato 知识库 ───────────────────────────────────────────────────
