@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 内置自检：零 GPU、零网络、零子进程，全部进程内完成。
@@ -40,6 +42,7 @@ public final class SelfTest {
             t09_engineOptionalAndResume();
             t10_gateAudioSegments();
             t11_gateFinalPureLogic();
+            t12_regexEnvironmentSentinel();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -306,6 +309,13 @@ public final class SelfTest {
         boolean staleFail = Capability.ActionResult.FAIL.equals(r3.status());
         check("T10 G2音段门禁: 数量不符FAIL/旧产物FAIL/旧残留可见(warn)", ok && countFail && staleFail,
                 "r1=" + r1.status() + r1.data() + " r2=" + r2.status() + " r3=" + r3.status());
+    }
+
+    /** T12 环境哨兵：捕获组正则若再出现"静默 no-match"（2026-10-03 凌晨暂态故障），这里当场变红。 */
+    private static void t12_regexEnvironmentSentinel() {
+        Matcher m = Pattern.compile("^(\\d+)_").matcher("12_ab");
+        boolean ok = m.matches() && m.group(1).equals("12");
+        check("T12 环境哨兵: 捕获组正则匹配正常", ok, "本机 JDK 捕获组再次失灵（2026-10-03 凌晨故障复发）");
     }
 
     private static void t11_gateFinalPureLogic() {

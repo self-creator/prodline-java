@@ -90,11 +90,11 @@ action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`）�
 
 ## ⚠ 本机环境坑（重要）
 
-**这台机器的 JDK 21 被魔改**：`java.util.regex.Pattern.groupCount()` 被移除，
-且**含捕获组的正则在运行时一律匹配失败**（`(\\d+)` 这类会静默 no-match）。
-因此：产线代码全部**零捕获组**（手工解析 ffmpeg 输出/文件名）；`gates.audioSegments`
-会对传入 pattern 做手工扫描，发现捕获组直接 FAIL。SelfTest 的 T5 含反向自检。
-若换机器（正常 JDK），代码无需改动，仅守卫自动放行。
+**本机 JDK 21（Microsoft 正版 build）的 `Pattern.groupCount()` 不存在**（javap/javac 稳定复现——疑被本机工具链裁剪）；
+含捕获组的正则匹配失败是**暂态现象**（2026-10-03 00:0x 复现，08:09 复测消失，成因未定）。
+因此：产线代码**不使用 groupCount() 等被裁剪 API**，文件名/ffmpeg 输出全部手工解析；
+`gates.audioSegments` 对传入 pattern 做手工扫描，发现捕获组直接 FAIL；
+SelfTest **T12 是哨兵**：捕获组匹配再失败会当场变红。换正常 JDK 时代码零改动，守卫自动放行。
 
 ## 与现有产线的关系
 
