@@ -30,6 +30,7 @@ public final class GatesPlugin implements Capability {
         ctx.registerAction("gates.shotDurations", GatesPlugin::shotDurations);
         ctx.registerAction("gates.audioSegments", GatesPlugin::audioSegments);
         ctx.registerAction("gates.final", GatesPlugin::finalCheck);
+        ctx.registerAction("gates.referenceGraph", ReferenceGraph::check);
     }
 
     // ── G1 逐镜时长对账 ─────────────────────────────────────────────────────

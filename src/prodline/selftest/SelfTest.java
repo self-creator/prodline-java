@@ -44,6 +44,7 @@ public final class SelfTest {
             t11_gateFinalPureLogic();
             t12_regexEnvironmentSentinel();
             t13_edlValidation();
+            t14_referenceGraph();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -228,6 +229,52 @@ public final class SelfTest {
         boolean missing = Capability.ActionResult.FAIL.equals(r4.status());
         check("T13 剪辑单: 未采用未交代FAIL/全交代PASS/重复FAIL/悬空引用FAIL", undeclared && ok && dup && missing,
                 "r1=" + r1.status() + " r2=" + r2.status() + " r3=" + r3.status() + " r4=" + r4.status());
+    }
+
+    // ── T14 G4 引用完整性 ───────────────────────────────────────────────────
+    private static void t14_referenceGraph() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t14");
+        // 坏分镜表：重复 id + 悬空角色 + 剪辑单引用越镜 + src 引用未声明场景
+        Path bad = dir.resolve("bad.json");
+        Files.writeString(bad, """
+            {"chars":{"jiangzhu":"锚点"},"scenes":["EP001-SC001"],
+             "shots":[
+               {"id":1,"dialogue":[{"who":"jiangzhu","text":"斩因。"}]},
+               {"id":1,"dialogue":[{"who":"ghost","text":"谁？"}]},
+               {"id":2}
+             ]}
+            """);
+        Path edl = dir.resolve("edl.json");
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"},{\"shot\":9,\"src\":\"EP001-SC999\"}]}");
+        var r1 = prodline.plugins.ReferenceGraph.check(Map.of(
+                "storyboard", bad.toString(), "edl", edl.toString()));
+        String errs = String.valueOf(r1.data().get("errors"));
+        boolean badOk = Capability.ActionResult.FAIL.equals(r1.status())
+                && errs.contains("id 重复") && errs.contains("未声明角色: ghost")
+                && errs.contains("不存在的镜头: shot 9") && errs.contains("未声明的场景: EP001-SC999");
+        // 好分镜表：全对
+        Path good = dir.resolve("good.json");
+        Files.writeString(good, """
+            {"chars":{"jiangzhu":"锚点"},"scenes":["EP001-SC001"],
+             "shots":[{"id":1,"dialogue":[{"who":"jiangzhu","text":"斩因。"}]}]}
+            """);
+        var r2 = prodline.plugins.ReferenceGraph.check(Map.of(
+                "storyboard", good.toString(), "edl", edl.toString()));
+        boolean goodBad = Capability.ActionResult.FAIL.equals(r2.status()); // shot9 仍越界
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"}]}");
+        var r3 = prodline.plugins.ReferenceGraph.check(Map.of(
+                "storyboard", good.toString(), "edl", edl.toString()));
+        boolean goodOk = Capability.ActionResult.PASS.equals(r3.status());
+        // UNVERIFIED：分镜表无 scenes + requireRefs=true → FAIL
+        Path noscenes = dir.resolve("noscenes.json");
+        Files.writeString(noscenes, "{\"chars\":{},\"shots\":[{\"id\":1}]}");
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"}]}");
+        var r4 = prodline.plugins.ReferenceGraph.check(Map.of(
+                "storyboard", noscenes.toString(), "edl", edl.toString(), "requireRefs", true));
+        boolean unv = Capability.ActionResult.FAIL.equals(r4.status())
+                && String.valueOf(r4.data().get("unverified")).contains("scenes");
+        check("T14 G4引用图: 重复id/悬空角色/越镜引用/未声明场景/UNVERIFIED处置",
+                badOk && goodBad && goodOk && unv, errs);
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────
