@@ -48,6 +48,7 @@ public final class Main {
             case "doctor" -> doctor(argValue(a, "--profile"));
             case "run" -> runCmd(a);
             case "verify" -> verifyCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
+            case "board" -> boardCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             default -> { help(); yield 0; }
         };
     }
@@ -183,6 +184,30 @@ public final class Main {
         }
     }
 
+    private static int boardCmd(String profilePath, String runDirStr) throws Exception {
+        if (profilePath == null || runDirStr == null) {
+            System.err.println("用法: board --profile <p.json> --runDir <runs/<runId>>");
+            return 2;
+        }
+        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        Path runDir = Path.of(runDirStr);
+        Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
+        String runId = runDir.getFileName().toString();
+        Map<String, String> byStage = new java.util.LinkedHashMap<>();
+        for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
+        for (var row : ledger.read().rows()) {
+            if (!"result".equals(String.valueOf(row.get("kind")))) continue;
+            byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
+        }
+        var dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runId);
+        List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
+        List<String> anomalies = ledger.anomalies(180);
+        Path out = runDir.resolve("看板.html");
+        prodline.workflow.Board.write(out, runId, byStage, dataByStage, lims, anomalies);
+        System.out.println("看板已生成: " + out);
+        return 0;
+    }
+
     private static int verifyCmd(String profilePath, String runDirStr) throws Exception {
         if (profilePath == null || runDirStr == null) {
             System.err.println("用法: verify --profile <profile.json> --runDir <runs/<runId>>");
@@ -204,6 +229,11 @@ public final class Main {
         if (!anomalies.isEmpty()) { System.out.println("  台账异常: " + anomalies); return 1; }
         boolean allPass = byStage.values().stream().allMatch(s -> "PASS".equals(s) || "SKIP".equals(s));
         System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
+        Map<String, Map<String, Object>> dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runDir.getFileName().toString());
+        List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
+        System.out.println("  本次没证明什么:");
+        if (lims.isEmpty()) System.out.println("    （无——所有可验项均已验）");
+        else for (String l : lims) System.out.println("    - " + l);
         return allPass ? 0 : 1;
     }
 
@@ -221,7 +251,8 @@ public final class Main {
                   prodline doctor --profile <p.json>              项目配置体检
                   prodline run --profile <p.json> [--fromStage id|--skip a,b]
                                                                   跑一次工作流（会触发真实生产）
-                  prodline verify --profile <p.json> --runDir <runs/<runId>>
+                  prodline board --profile <p.json> --runDir <runs/<runId>>
+                                                                  生成静态 HTML 看板（台账投影）
                                                                   交付前总闸：台账+门禁结论复核
                 """);
     }

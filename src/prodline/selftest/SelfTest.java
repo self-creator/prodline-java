@@ -45,6 +45,7 @@ public final class SelfTest {
             t12_regexEnvironmentSentinel();
             t13_edlValidation();
             t14_referenceGraph();
+            t15_limitationsAndBoard();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -275,6 +276,34 @@ public final class SelfTest {
                 && String.valueOf(r4.data().get("unverified")).contains("scenes");
         check("T14 G4引用图: 重复id/悬空角色/越镜引用/未声明场景/UNVERIFIED处置",
                 badOk && goodBad && goodOk && unv, errs);
+    }
+
+    // ── T15 交付边界声明 + 看板 ─────────────────────────────────────────────
+    private static void t15_limitationsAndBoard() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t15");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        led.intent("r1", "g3");
+        led.result("r1", "g3", "PASS", Map.of("whisper", "UNVERIFIED（未提供 transcript）"));
+        Map<String, String> st = new java.util.LinkedHashMap<>();
+        st.put("g3", "PASS");
+        st.put("g4", null);
+        Map<String, Map<String, Object>> data = prodline.workflow.Limitations.dataByStage(led, "r1");
+        Map<String, Object> profile = Json.parseObj("""
+            {"paths":{},"video":{},"workflow":{"stages":[
+              {"id":"g3","action":"x","args":{"requireTag":false}},
+              {"id":"g4","action":"x"}]}}
+            """);
+        List<String> lims = prodline.workflow.Limitations.of(profile, st, data);
+        boolean ok = lims.stream().anyMatch(l -> l.contains("whisper"))
+                && lims.stream().anyMatch(l -> l.contains("素材版本戳"))
+                && lims.stream().anyMatch(l -> l.contains("runTag"))
+                && lims.stream().anyMatch(l -> l.contains("字幕"))
+                && lims.stream().anyMatch(l -> l.contains("stage 未执行: g4"));
+        Path html = dir.resolve("看板.html");
+        prodline.workflow.Board.write(html, "r1", st, data, lims, List.of());
+        String h = Files.readString(html);
+        ok &= h.contains("g3") && h.contains("本次没证明什么") && h.contains("UNVERIFIED");
+        check("T15 limitations声明+HTML看板投影", ok, String.join(" | ", lims));
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────
