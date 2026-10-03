@@ -34,13 +34,14 @@
          "@paths.python",
          "@paths.capabilityEntry",
          "run",
-         "upscale",
-         "--",
          "postprocess",
+         "--",
          "--raw-dir",
          "@paths.rawDir",
          "--final-dir",
          "@paths.finalDir",
+         "--suffix-final",
+         "@paths.clipSuffix",
          "--scale",
          "4",
          "--tile",
@@ -55,9 +56,16 @@
        "timeoutSec": 14400,
        "expectExists": [
          "@paths.finalDir"
+       ],
+       "expectGlobMin": [
+         {
+           "dir": "@paths.finalDir",
+           "glob": "*@paths.clipSuffix",
+           "min": "1"
+         }
        ]
      },
-     "_note": "调 Python 产线系统能力 upscale/postprocess：真超分→sr-check 空放大验收→伪字擦除→红果规整（provider 未配置即 fail-closed，绝不退回 lanczos 空放大）",
+     "_note": "调 Python 产线系统能力 upscale/postprocess：真超分→sr-check 空放大验收→伪字擦除→红果规整（provider 未配置即 fail-closed，绝不退回 lanczos 空放大）。⚠ sr-check 在链内只判画质（中间态，内部强制 --no-spec）：x4 出来是 1440x2560，此处查 1080x1920 规格必然 FAIL，会把成功的超分逐个作废（2026-10-03 事故：GPU 空烧 75 分钟零交付）。规格验收只在规整之后发生。expectGlobMin 断言批量段真的落地了——不再靠『目录存在』放行。",
      "waits": [
        "stage.creative.done"
      ]
@@ -83,9 +91,12 @@
        "env": [
          "PRODLINE_PROJECT=@paths.capProject"
        ],
-       "timeoutSec": 600
+       "timeoutSec": 600,
+       "expectExists": [
+         "@paths.srCheckJson"
+       ]
      },
-     "_note": "空放大抽检：PSNR 高于阈值即判定为纯插值空放大并判 FAIL，糊片不得进成片",
+     "_note": "空放大抽检：PSNR 高于阈值即判定为纯插值空放大并判 FAIL，糊片不得进成片。⚠ --delivered 必须填**规整后的交付件**（1080x1920），此时画质与规格一并验收；若指向超分中间态（x4 ⇒ 1440x2560）则**必须显式追加 --no-spec**，否则规格体检必然 FAIL 且会把成功的超分作废 —— 这条分工是 2026-10-03 事故的直接修正。expectExists 断言验收书确实落盘（没出 JSON 等于没验）。",
      "waits": [
        "stage.postprocess.done"
      ]

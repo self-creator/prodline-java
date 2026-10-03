@@ -67,10 +67,7 @@ public final class WorkflowEngine implements AutoCloseable {
 
     /** @paths.xxx 深替换：递归进 List/Map（exec.run 的 cmd 是列表，元素也要替换——E2E 实测教训）。 */
     private static Object deepResolve(Object v, Map<String, Object> paths) {
-        if (v instanceof String s && s.startsWith("@paths.")) {
-            Object r = paths.get(s.substring("@paths.".length()));
-            return r != null ? r : v;
-        }
+        if (v instanceof String s) return substString(s, paths);
         if (v instanceof List<?> l) {
             List<Object> out = new ArrayList<>();
             for (Object x : l) out.add(deepResolve(x, paths));
@@ -82,6 +79,40 @@ public final class WorkflowEngine implements AutoCloseable {
             return out;
         }
         return v;
+    }
+
+    /**
+     * 字符串内的 @paths 替换（**子串级**，不再要求整串相等）。
+     *
+     * ⚠ 为什么必须有这一步（2026-10-03 事故）：旧实现要求字符串**完全等于** "@paths.xxx"，
+     *   于是 env 里的 "PRODLINE_PROJECT=@paths.capProject"、glob 里的 "*@paths.clipSuffix"
+     *   这类**嵌在字串中间**的引用一律替换不掉，原样当作字面量塞进子进程 ——
+     *   dry-run 发现不了（它不执行命令），实跑第一秒就炸「项目根不存在：@paths.capProject」。
+     *   ⇒ 教训：占位符替换必须按**子串**做；且 dry-run 通过**不足以**证明绑定正确。
+     */
+    private static Object substString(String s, Map<String, Object> paths) {
+        if (!s.contains("@paths.")) return s;
+        StringBuilder sb = new StringBuilder(s);
+        int guard = 0;
+        while (guard++ < 64) {
+            int i = sb.indexOf("@paths.");
+            if (i < 0) break;
+            int start = i + "@paths.".length();
+            int end = start;
+            while (end < sb.length()) {
+                char c = sb.charAt(end);
+                if (c == '/' || c == '\\' || c == '.' || c == ' ' || c == ',' || c == '*' || c == '=') break;
+                end++;
+            }
+            if (end == start) break;                       // "@paths." 后无键名：不猜，原样留
+            String key = sb.substring(start, end);
+            Object rep = paths.get(key);
+            if (rep == null) break;                        // 未绑定：留给 flow.resolve 报错，不静默吞
+            String rs = String.valueOf(rep);
+            if (rs.contains("@paths.")) break;             // 防自引用无限展开
+            sb.replace(i, end, rs);
+        }
+        return sb.toString();
     }
 
     private final EventBus bus;

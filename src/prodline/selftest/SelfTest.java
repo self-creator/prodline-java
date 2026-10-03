@@ -12,6 +12,7 @@ import prodline.workflow.WorkflowEngine;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.stream.Stream;
 import java.util.Map;
@@ -54,6 +55,7 @@ public final class SelfTest {
             t20_protocolClean();
             t21_resumeRebuild();
             t23_standardFlowGuard();
+            t24_execExpectGlobMin();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -685,6 +687,80 @@ public final class SelfTest {
                 !keys.isEmpty() && Capability.ActionResult.FAIL.equals(miss.status())
                         && Capability.ActionResult.PASS.equals(okr.status()),
                 "keys=" + keys.size() + " miss=" + miss.status() + " ok=" + okr.status());
+    }
+
+    // ── T24 exec.run 批量产出「数量」断言（2026-10-03 事故固化）─────────────
+    // 事故现场：21 段后处理段段失败，finalDir 目录始终存在 ⇒ expectExists 判 PASS
+    // ⇒ 阶段全绿、零交付、GPU 空烧 87 分钟。批量阶段必须断言数量而非存在。
+    @SuppressWarnings("unchecked")
+    private static void t24_execExpectGlobMin() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t24");
+        for (int i = 1; i <= 3; i++) Files.writeString(dir.resolve("seg0" + i + "_deliver.mp4"), "x");
+        var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
+        new prodline.plugins.ExecPlugin().apply(ctx);
+        Capability.Action run = ctx.actions().get("exec.run");
+        if (run == null) { check("T24 exec.run 注册可用", false, "actions=" + ctx.actions().keySet()); return; }
+
+        Map<String, Object> base = new LinkedHashMap<>();
+        base.put("cmd", List.of("cmd", "/c", "ver"));   // 必然成功的空命令：只测断言本身
+        base.put("timeoutSec", 60);
+
+        Map<String, Object> ok1 = new LinkedHashMap<>(base);
+        ok1.put("expectGlobMin", List.of(Map.of("dir", dir.toString(), "glob", "*_deliver.mp4", "min", 2)));
+        var r1 = run.run(ok1);
+        check("T24 expectGlobMin: 实到 3 ≥ 要求 2 → PASS", Capability.ActionResult.PASS.equals(r1.status()),
+                r1.status() + " " + r1.data());
+
+        Map<String, Object> bad = new LinkedHashMap<>(base);
+        bad.put("expectGlobMin", List.of(Map.of("dir", dir.toString(), "glob", "*_deliver.mp4", "min", 5)));
+        var r2 = run.run(bad);
+        check("T24 expectGlobMin: 实到 3 < 要求 5 → FAIL", Capability.ActionResult.FAIL.equals(r2.status()),
+                r2.status() + " " + r2.data());
+
+        Map<String, Object> gone = new LinkedHashMap<>(base);
+        gone.put("expectGlobMin", List.of(Map.of("dir", dir.resolve("nope").toString(), "glob", "*_deliver.mp4", "min", 1)));
+        var r3 = run.run(gone);
+        check("T24 expectGlobMin: 目录缺失 → FAIL（fail-closed，不猜不静默）",
+                Capability.ActionResult.FAIL.equals(r3.status()), r3.status() + " " + r3.data());
+
+        var r4 = run.run(base);   // 不声明断言 ⇒ 行为不变（旧 profile 不得被破坏）
+        check("T24 expectGlobMin 缺省时向后兼容 → PASS", Capability.ActionResult.PASS.equals(r4.status()),
+                r4.status() + " " + r4.data());
+
+        // ⑤ 子串级绑定（2026-10-03 事故回归）：
+        //    旧实现只认「整串等于 @paths.x」，于是 "K=@paths.capProject"、"*@paths.suffix"
+        //    这类嵌在中间的引用全被当字面量塞进子进程 —— dry-run 绿、实跑第一秒炸。
+        Map<String, Object> sa = null;
+        try {
+            // 走真实解析链（含 @paths 深替换），而不是直接调私有方法
+            Map<String, Object> args0 = new LinkedHashMap<>();
+            args0.put("cmd", List.of("K=@paths.root", "@paths.root/bin/x.exe", "*@paths.suffix"));
+            args0.put("env", List.of("A=@paths.root"));
+            args0.put("note", "字面 @paths.none 不该被替换");
+            Map<String, Object> stage0 = new LinkedHashMap<>();
+            stage0.put("id", "s1");
+            stage0.put("action", "exec.run");
+            stage0.put("args", args0);
+            stage0.put("waits", List.of());
+            Map<String, Object> profile0 = new LinkedHashMap<>();
+            // ⚠ 绑定值不得含盘符（T20 协议洁净会拦 src/ 下的字母:反斜杠 形状）
+            profile0.put("paths", Map.of("root", "ROOTDIR", "suffix", "_done.mp4"));
+            profile0.put("workflow", Map.of("stages", List.of(stage0)));
+            sa = prodline.workflow.WorkflowEngine.parseStages(profile0).get(0).args();
+        } catch (Throwable t) {
+            check("T24 子串级 @paths 绑定", false, "buildStages 抛异常: " + t);
+            return;
+        }
+        List<?> cmd = (List<?>) sa.get("cmd");
+        List<?> env = (List<?>) sa.get("env");
+        boolean subOk = cmd.size() == 3
+                && "K=ROOTDIR".equals(String.valueOf(cmd.get(0)))
+                && "ROOTDIR/bin/x.exe".equals(String.valueOf(cmd.get(1)))
+                && "*_done.mp4".equals(String.valueOf(cmd.get(2)))
+                && env.size() == 1 && "A=ROOTDIR".equals(String.valueOf(env.get(0)))
+                && sa.get("note").toString().contains("@paths.none");  // 未绑定 key 不被吞
+        check("T24 子串级 @paths 绑定：K=@paths.x / 路径尾缀 / *通配 / 嵌套 list 全替换", subOk,
+                "cmd=" + cmd + " env=" + env + " note=" + sa.get("note"));
     }
 
     // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────
