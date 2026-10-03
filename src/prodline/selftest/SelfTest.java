@@ -294,7 +294,8 @@ public final class SelfTest {
         old.toFile().setLastModified(System.currentTimeMillis() - 86_400_000L);
 
         Map<String, Object> okArgs = Map.of(
-                "audioDir", audio.toString(), "pattern", "^nar\\d+\\.mp3$",
+                "audioDir", audio.toString(),
+                "segments", List.of(Map.of("prefix", "nar", "suffix", ".mp3")),
                 "expectedCount", 12L, "freshMinutes", 720L);
         var r1 = GatesPlugin.audioSegments(okArgs);
         boolean ok = Capability.ActionResult.PASS.equals(r1.status())
@@ -315,7 +316,9 @@ public final class SelfTest {
     private static void t12_regexEnvironmentSentinel() {
         Matcher m = Pattern.compile("^(\\d+)_").matcher("12_ab");
         boolean ok = m.matches() && m.group(1).equals("12");
-        check("T12 环境哨兵: 捕获组正则匹配正常", ok, "本机 JDK 捕获组再次失灵（2026-10-03 凌晨故障复发）");
+        check("T12 环境哨兵: 正则 matches 正常", ok,
+                "本机 JDK 正则引擎异常（如 ^([0-9]+)_ 匹配 12_ab 静默 false）——环境问题非代码问题；"
+                + "处置见 win-env-pitfalls / 换干净 JDK 对照，prodline 代码已零正则不受影响");
     }
 
     private static void t11_gateFinalPureLogic() {

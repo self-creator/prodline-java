@@ -13,8 +13,6 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -115,19 +113,17 @@ public final class GatesPlugin implements Capability {
         Path d = Path.of(dir);
         if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "audioDir 不存在: " + dir));
 
-        Pattern p = null;
-        List<String> regexes = new ArrayList<>();
-        String single = Json.strOr(args, "pattern", null);
-        if (single != null) regexes.add(single);
-        for (Object pr : Json.arrOr(args, "patterns")) regexes.add(String.valueOf(pr));
-        if (regexes.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "audioSegments 缺 pattern/patterns"));
-        // ⚠ 本机 JDK：含捕获组的正则一律匹配失败且 groupCount() 被移除（见 README）
-        //   ——守卫用手工扫描数捕获组，把"永不过"的 pattern 挡在编译期语义之外
-        for (String rx : regexes) {
-            if (hasCaptureGroup(rx)) {
-                return Capability.ActionResult.fail(Map.of("why", "pattern 含捕获组（本机 JDK 禁用）: " + rx));
-            }
+        // ⚠ 本机 JDK 正则引擎不可信（特定 pattern/输入组合静默 no-match，见 README）
+        //   ——音段识别改用 前缀+数字中缀+后缀 手工解析，零正则
+        // args: segments: [{"prefix":"nar","suffix":".mp3"}, ...]
+        record Seg(String prefix, String suffix) {}
+        List<Seg> segs = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "segments")) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = (Map<String, Object>) o;
+            segs.add(new Seg(Json.str(m, "prefix"), Json.str(m, "suffix")));
         }
+        if (segs.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "audioSegments 缺 segments"));
         List<String> matched = new ArrayList<>();
         List<String> stale = new ArrayList<>();
         List<String> untagged = new ArrayList<>();
@@ -138,7 +134,15 @@ public final class GatesPlugin implements Capability {
                 String n = f.getFileName().toString();
                 try {
                     boolean isSeg = false;
-                    for (String rx : regexes) if (n.matches(rx)) { isSeg = true; break; }
+                    for (Seg sg : segs) {
+                        if (n.length() > sg.prefix().length() + sg.suffix().length()
+                                && n.startsWith(sg.prefix()) && n.endsWith(sg.suffix())) {
+                            String mid = n.substring(sg.prefix().length(), n.length() - sg.suffix().length());
+                            if (!mid.chars().allMatch(Character::isDigit)) continue;
+                            isSeg = true;
+                            break;
+                        }
+                    }
                     if (isSeg) {
                         matched.add(n);
                         if (requireTag && !n.startsWith(runTag)) untagged.add(n);

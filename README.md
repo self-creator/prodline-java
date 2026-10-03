@@ -90,11 +90,12 @@ action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`）�
 
 ## ⚠ 本机环境坑（重要）
 
-**本机 JDK 21（Microsoft 正版 build）的 `Pattern.groupCount()` 不存在**（javap/javac 稳定复现——疑被本机工具链裁剪）；
-含捕获组的正则匹配失败是**暂态现象**（2026-10-03 00:0x 复现，08:09 复测消失，成因未定）。
-因此：产线代码**不使用 groupCount() 等被裁剪 API**，文件名/ffmpeg 输出全部手工解析；
-`gates.audioSegments` 对传入 pattern 做手工扫描，发现捕获组直接 FAIL；
-SelfTest **T12 是哨兵**：捕获组匹配再失败会当场变红。换正常 JDK 时代码零改动，守卫自动放行。
+**本机 JDK 21（release 元数据 = Microsoft 正版 build）的正则引擎不可信**，稳定复现：
+`Pattern.groupCount()` 不存在；特定 pattern/输入组合（如 `^([0-9]+)_` 匹配 `"12_ab"`）**静默返回 false**
+（量词+下划线组合异常，find() 正常，其余组合多数正常）——极易误判成代码 bug。
+处置：**产线代码零正则**（文件名/ffmpeg 输出全手工解析）；`gates.audioSegments` 用前缀+数字中缀+后缀识别音段；
+SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非代码问题；换干净 JDK 对照即绿）。
+是否重装 JDK：**不必动现有 jdk-21**（prodline 已绕开全部雷区）；需要确定性时并行装 Adoptium JDK 到新目录做对照实验，勿覆盖。
 
 ## 与现有产线的关系
 

@@ -31,7 +31,7 @@
         "waits": ["stage.gen.done"] },
       { "id": "audio",      "action": "v41.audio", "waits": ["gate.g1.recorded"] },
       { "id": "g2",         "action": "gates.audioSegments",
-        "args": { "audioDir": "@paths.audioDir", "patterns": ["^nar[0-9]+[.]mp3$", "^dlg[0-9]+[.]mp3$"],
+        "args": { "audioDir": "@paths.audioDir", "segments": [{"prefix": "nar", "suffix": ".mp3"}, {"prefix": "dlg", "suffix": ".mp3"}],
                    "expectedCount": 12, "freshMinutes": 720, "requireTag": false, "runTag": "demo_" },
         "waits": ["stage.audio.done"] },
       { "id": "final",      "action": "v41.final", "waits": ["stage.g2.done"] },
