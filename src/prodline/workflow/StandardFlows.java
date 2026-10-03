@@ -289,27 +289,39 @@ public final class StandardFlows {
         return new ArrayList<>(keys);
     }
 
+    /**
+     * 收集所有被引用的 @paths 键名 —— **必须与 WorkflowEngine.substString 同构**。
+     *
+     * ⚠ 为什么要共用同一套扫描与键名规则（B7 / 2026-10-03）：
+     * 原先这里只认「整整以 "@paths." 开头」的字符串，外加一份自定义的终止符集；
+     * 而替换器是**子串扫描 + 键名白名单**。两条规则不一致的后果是：
+     * 形如 "PROJ=@paths.capProject" 的引用 —— **收集器扫不到**（报告"绑定齐全"），
+     * 而**替换器会替换并在缺键时抛"未绑定"** ⇒ 本该在开工前拦住的问题，
+     * 被推迟到实跑的第一秒才炸。这与本轮事故里的 dry-run 假绿是同一种机制。
+     *
+     * ⇒ 现在两边共用 WorkflowEngine.PREFIX 与 WorkflowEngine.isKeyChar，不再各写一份。
+     */
     private static void collectPathKeys(Object v, Set<String> keys) {
         if (v instanceof String s) {
-            if (s.startsWith("@paths.")) {
-                String k = s.substring("@paths.".length());
-                int cut = Math.min(indexOfAny(k), k.length());
-                if (cut < 0) cut = k.length();
-                if (cut > 0) keys.add(k.substring(0, cut));
+            int i = 0;
+            while (true) {
+                int at = s.indexOf(WorkflowEngine.PREFIX, i);
+                if (at < 0) break;
+                // 转义段（@@前缀.）＝字面量文本，**不计入待绑定引用**——否则 dry-run
+                // 的"缺绑定"预检会把模板里合法的字面占位文本误报成缺键（GLM-V3 复核）。
+                // 收集器必须与 substString 的转义语义同构，这是第三处也是最后一处规则点。
+                if (at > 0 && s.charAt(at - 1) == '@') { i = at + 1; continue; }
+                int start = at + WorkflowEngine.PREFIX.length();
+                int end = start;
+                while (end < s.length() && WorkflowEngine.isKeyChar(s.charAt(end))) end++;
+                if (end > start) keys.add(s.substring(start, end));
+                i = end > start ? end : start + 1;   // 空键名时也要推进，避免死循环
             }
         } else if (v instanceof Map<?, ?> m) {
             for (var e : m.entrySet()) collectPathKeys(e.getValue(), keys);
         } else if (v instanceof List<?> l) {
             for (Object o : l) collectPathKeys(o, keys);
         }
-    }
-
-    private static int indexOfAny(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c == '/' || c == '\\' || c == '.' || c == ' ' || c == ',') return i;
-        }
-        return -1;
     }
 
     @SuppressWarnings("unchecked")

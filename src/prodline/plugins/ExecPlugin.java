@@ -78,13 +78,20 @@ public final class ExecPlugin implements Capability {
                 continue;
             }
             @SuppressWarnings("unchecked")
-            Map<String, Object> spec = (Map<String, Object>) gm;
-            String dir = Json.strOr(spec, "dir", "");
-            String glob = Json.strOr(spec, "glob", "");
-            long min = Json.longOr(spec, "min", 1);
-            long cnt = countGlob(dir, glob);
-            if (cnt < min) {
-                shortfall.add(String.format("dir=%s glob=%s 实到 %d < 要求 %d", dir, glob, cnt, min));
+            Map<String, Object> sp = (Map<String, Object>) gm;
+            String dir = Json.strOr(sp, "dir", "");
+            String glob = Json.strOr(sp, "glob", "");
+            long min = Json.longOr(sp, "min", 1);
+            // min<=0 一律判非法：否则「统计出错返回 0」会被 0 阈值静默放行（GLM 复核指出）
+            if (min < 1) {
+                shortfall.add(String.format("dir=%s glob=%s 的 min=%d 非法（必须 ≥1）", dir, glob, min));
+                continue;
+            }
+            Cnt cnt = countGlob(dir, glob);
+            if (cnt.n < min) {
+                shortfall.add(String.format("dir=%s glob=%s 实到 %d < 要求 %d%s",
+                        dir, glob, cnt.n, min,
+                        cnt.why.isEmpty() ? "" : "  〔统计异常：" + cnt.why + "〕"));
             }
         }
         if (!shortfall.isEmpty()) {
@@ -94,21 +101,38 @@ public final class ExecPlugin implements Capability {
         return Capability.ActionResult.pass(d);
     }
 
-    /** 统计目录下匹配 glob 的条目数；目录不存在或不可读返回 0（fail-closed：宁可判少也不猜）。 */
-    private static long countGlob(String dir, String glob) {
-        if (dir.isEmpty() || glob.isEmpty()) return 0;
+    /** 一次目录清点结果：n = 命中条数，why = 为什么没清到（空串表示清点正常完成）。 */
+    private record Cnt(long n, String why) {}
+
+    /**
+     * 统计目录下匹配 glob 的条目数。
+     *
+     * ⚠ 为什么连「为什么没清到」也要返回（2026-10-03 UAT 三家一致指出）：
+     * 初版把权限不足 / IO 失败 / glob 模式非法 / 目录不存在**统一吞成 0**，
+     * 于是失败原因只剩「数量不足」四个字 —— 是目录压根没生成、还是没权限读、
+     * 还是通配写错了，完全不可分辨，而这三者的修法完全不同。fail-closed 的方向
+     * 没错（判失败是对的），但**吞掉原因等于销毁现场** —— 与本轮「失败即删中间产物
+     * 导致查无可查」是同一种反模式。
+     */
+    private static Cnt countGlob(String dir, String glob) {
+        if (dir.isEmpty()) return new Cnt(0, "dir 为空");
+        if (glob.isEmpty()) return new Cnt(0, "glob 为空");
+        java.nio.file.PathMatcher pm;
+        try {   // 显式校验模式的合法性，不再靠「抛异常→计 0」这种副作用
+            pm = java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + glob);
+        } catch (Exception e) {
+            return new Cnt(0, "glob 模式非法: " + e.getClass().getSimpleName());
+        }
         try {
             Path d = Path.of(dir);
-            if (!Files.isDirectory(d)) return 0;
-            java.nio.file.PathMatcher pm =
-                    java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + glob);
+            if (!Files.isDirectory(d)) return new Cnt(0, "目录不存在或不是目录");
             try (var stream = Files.newDirectoryStream(d)) {
                 long n = 0;
                 for (Path p : stream) if (pm.matches(p.getFileName())) n++;
-                return n;
+                return new Cnt(n, "");
             }
         } catch (Exception e) {
-            return 0;
+            return new Cnt(0, "目录不可读/IO 失败: " + e.getClass().getSimpleName());
         }
     }
 }

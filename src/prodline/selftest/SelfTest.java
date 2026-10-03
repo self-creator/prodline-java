@@ -734,9 +734,12 @@ public final class SelfTest {
         try {
             // 走真实解析链（含 @paths 深替换），而不是直接调私有方法
             Map<String, Object> args0 = new LinkedHashMap<>();
-            args0.put("cmd", List.of("K=@paths.root", "@paths.root/bin/x.exe", "*@paths.suffix"));
-            args0.put("env", List.of("A=@paths.root"));
-            args0.put("note", "字面 @paths.none 不该被替换");
+            args0.put("cmd", List.of(
+                    "K=@paths.root",                       // 前缀式（环境变量场景）
+                    "@paths.root/bin/x.exe",               // 拼路径尾缀
+                    "*@paths.suffix",                      // 通配式（expectGlobMin 场景）
+                    "A=@paths.root&B=@paths.suffix"));     // 复核点：同一串里两个引用都要替换
+            args0.put("env", List.of("A=@paths.root"));    // 嵌套 list 里的字串
             Map<String, Object> stage0 = new LinkedHashMap<>();
             stage0.put("id", "s1");
             stage0.put("action", "exec.run");
@@ -753,14 +756,104 @@ public final class SelfTest {
         }
         List<?> cmd = (List<?>) sa.get("cmd");
         List<?> env = (List<?>) sa.get("env");
-        boolean subOk = cmd.size() == 3
+        boolean subOk = cmd.size() == 4
                 && "K=ROOTDIR".equals(String.valueOf(cmd.get(0)))
                 && "ROOTDIR/bin/x.exe".equals(String.valueOf(cmd.get(1)))
                 && "*_done.mp4".equals(String.valueOf(cmd.get(2)))
-                && env.size() == 1 && "A=ROOTDIR".equals(String.valueOf(env.get(0)))
-                && sa.get("note").toString().contains("@paths.none");  // 未绑定 key 不被吞
-        check("T24 子串级 @paths 绑定：K=@paths.x / 路径尾缀 / *通配 / 嵌套 list 全替换", subOk,
-                "cmd=" + cmd + " env=" + env + " note=" + sa.get("note"));
+                // ⚠ 这条是 UAT 复核新增：初版遇未绑定键直接 break，会让**同一字符串后面
+                //   所有合法引用跟着不替换**（静默半替换）。此处第一个占位符没绑出问题，
+                //   第二个必须照常替换 —— 少换一个都不算过。
+                && "A=ROOTDIR&B=_done.mp4".equals(String.valueOf(cmd.get(3)))
+                && env.size() == 1 && "A=ROOTDIR".equals(String.valueOf(env.get(0)));
+        check("T24 子串级 @paths 绑定：K=@paths.x / 路径尾缀 / *通配 / 复合串 / 嵌套 list 全替换", subOk,
+                "cmd=" + cmd + " env=" + env);
+
+        // ⑥ 未绑定键必须**当场 fail-fast**（初版：break → 半替换的串静默传给子进程，
+        //    直到子进程报「路径不存在：@paths.xxx」才发现，与事故2同一失败模式）
+        String failMsg = "";
+        try {
+            Map<String, Object> args1 = new LinkedHashMap<>();
+            args1.put("cmd", List.of("K=@paths.nope"));
+            Map<String, Object> stage1 = new LinkedHashMap<>();
+            stage1.put("id", "s1");
+            stage1.put("action", "exec.run");
+            stage1.put("args", args1);
+            stage1.put("waits", List.of());
+            Map<String, Object> pf1 = new LinkedHashMap<>();
+            pf1.put("paths", Map.of("root", "ROOTDIR"));
+            pf1.put("workflow", Map.of("stages", List.of(stage1)));
+            prodline.workflow.WorkflowEngine.parseStages(pf1);
+        } catch (Throwable t) {
+            failMsg = String.valueOf(t.getMessage());
+        }
+        check("T24 未绑定键 fail-fast（不再把半替换串下传）",
+                failMsg.contains("未绑定") && failMsg.contains("nope"), failMsg);
+
+        // ⑦ 替换值不再回扫：值里含占位符文本时按字面保留，不被二次解析
+        String noRecurse = "";
+        try {
+            Map<String, Object> args2 = new LinkedHashMap<>();
+            args2.put("cmd", List.of("@paths.trick"));
+            Map<String, Object> stage2 = new LinkedHashMap<>();
+            stage2.put("id", "s1");
+            stage2.put("action", "exec.run");
+            stage2.put("args", args2);
+            stage2.put("waits", List.of());
+            Map<String, Object> pf2 = new LinkedHashMap<>();
+            pf2.put("paths", Map.of("trick", "v=ROOTDIR&k=@paths.root"));
+            pf2.put("workflow", Map.of("stages", List.of(stage2)));
+            noRecurse = String.valueOf(
+                    ((List<?>) prodline.workflow.WorkflowEngine.parseStages(pf2).get(0).args()
+                            .get("cmd")).get(0));
+        } catch (Throwable t) {
+            noRecurse = "throw:" + t;
+        }
+        check("T24 替换值不回扫（含占位符文本的值按字面保留，不无限展开）",
+                "v=ROOTDIR&k=@paths.root".equals(noRecurse), noRecurse);
+
+        // ⑧ 转义：`@@paths.x` = 字面量 "@paths.x"（R3：没有转义的话，模板里
+        //    合法的字面占位文本会在缺键时把整个配置炸掉）
+        String esc = "";
+        try {
+            Map<String, Object> args3 = new LinkedHashMap<>();
+            args3.put("cmd", List.of("literal=@@paths.root", "real=@paths.root"));
+            Map<String, Object> stage3 = new LinkedHashMap<>();
+            stage3.put("id", "s1");
+            stage3.put("action", "exec.run");
+            stage3.put("args", args3);
+            stage3.put("waits", List.of());
+            Map<String, Object> pf3 = new LinkedHashMap<>();
+            pf3.put("paths", Map.of("root", "ROOTDIR"));
+            pf3.put("workflow", Map.of("stages", List.of(stage3)));
+            List<?> cmd3 = (List<?>) prodline.workflow.WorkflowEngine.parseStages(pf3)
+                    .get(0).args().get("cmd");
+            esc = cmd3.get(0) + " | " + cmd3.get(1);
+        } catch (Throwable t) {
+            esc = "throw:" + t;
+        }
+        check("T24 转义 @@→字面 @，同串中未转义的引用照常替换",
+                "literal=@paths.root | real=ROOTDIR".equals(esc), esc);
+
+        // ⑨ 截断边界必须报错而非静默造坏串（R4：`@paths.root-后缀` 的键是 root，
+        //    后面跟 '-' —— 若静默截断就得到 "<值>-后缀" 半截串且不吭声）
+        String trunc = "";
+        try {
+            Map<String, Object> args4 = new LinkedHashMap<>();
+            args4.put("cmd", List.of("@paths.root-后缀"));
+            Map<String, Object> stage4 = new LinkedHashMap<>();
+            stage4.put("id", "s1");
+            stage4.put("action", "exec.run");
+            stage4.put("args", args4);
+            stage4.put("waits", List.of());
+            Map<String, Object> pf4 = new LinkedHashMap<>();
+            pf4.put("paths", Map.of("root", "ROOTDIR"));
+            pf4.put("workflow", Map.of("stages", List.of(stage4)));
+            prodline.workflow.WorkflowEngine.parseStages(pf4);
+        } catch (Throwable t) {
+            trunc = String.valueOf(t.getMessage());
+        }
+        check("T24 键名后非法字符显式报错（不静默截断造坏串）",
+                trunc.contains("非法字符") && trunc.contains("-"), trunc.isEmpty() ? "（没有抛错！）" : trunc);
     }
 
     // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────

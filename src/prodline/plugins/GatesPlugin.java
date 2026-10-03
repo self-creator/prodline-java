@@ -70,6 +70,9 @@ public final class GatesPlugin implements Capability {
         String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
         Path d = Path.of(dir);
         if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "shotsDir 不存在: " + dir));
+        // B13：fps<=0 时 frames/fps = Infinity/NaN，偏差判定会静默失效（实测"全 PASS"的假绿）→ 配置错误显式 FAIL
+        if (fps <= 0) return Capability.ActionResult.fail(Map.of("why",
+                "fps 配置非法(= " + fps + ")：必须为正数，否则计划时长 frames/fps 为 Infinity/NaN、偏差判定失效"));
 
         Map<Integer, Long> framesByShot = new LinkedHashMap<>();
         String storyboard = Json.strOr(args, "storyboard", null);
@@ -88,6 +91,10 @@ public final class GatesPlugin implements Capability {
         }
 
         Map<Integer, Double> actualByShot = new LinkedHashMap<>();
+        Map<Integer, String> fileByShot = new LinkedHashMap<>();
+        // B5：sr1_extra.mp4 与 sr1.mp4 的数字中缀都解析成 1 —— 旧实现后写覆盖先写，
+        // 结果时长取错文件、缺镜检测被掩盖。命中同一镜号的多个文件 = 直接 FAIL 并点名。
+        List<String> conflicts = new ArrayList<>();
         try (Stream<Path> ls = Files.list(d)) {
             ls.forEach(f -> {
                 String n = f.getFileName().toString();
@@ -96,13 +103,25 @@ public final class GatesPlugin implements Capability {
                 int us = mid.indexOf('_');
                 String num = us >= 0 ? mid.substring(0, us) : mid;
                 if (num.isEmpty() || !num.chars().allMatch(Character::isDigit)) return;
-                actualByShot.put(Integer.parseInt(num), Proc.durationSec(ffmpeg, f));
+                int shotNo = Integer.parseInt(num);
+                String prev = fileByShot.put(shotNo, n);
+                if (prev != null && !prev.equals(n)) {
+                    conflicts.add("shot" + shotNo + " ← [" + prev + " , " + n + "]");
+                    return;  // 绝不静默覆盖（镜号判据已不可信）
+                }
+                actualByShot.put(shotNo, Proc.durationSec(ffmpeg, f));
             });
         } catch (Exception e) {
             return Capability.ActionResult.fail(Map.of("why", "shotsDir 读取失败: " + e));
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
+        if (!conflicts.isEmpty()) {
+            out.put("conflicts", conflicts);
+            out.put("why", "镜号解析冲突（同一镜号命中多个文件，时长判据不可信）: " + conflicts
+                    + " —— 请清理/改名多余文件（如 sr1_extra 与 sr1 同时存在）");
+            return Capability.ActionResult.fail(out);
+        }
         List<String> missing = new ArrayList<>();
         List<String> deviations = new ArrayList<>();
         int found = 0;
@@ -247,7 +266,8 @@ public final class GatesPlugin implements Capability {
         if (sbPath != null) {
             stamp = assetStamp(Path.of(sbPath),
                     Json.strOr(args, "charRefsDir", null) == null ? null : Path.of(Json.strOr(args, "charRefsDir", null)));
-            if (stamp == null) return Capability.ActionResult.fail(Map.of("why", "素材版本戳计算失败"));
+            if (stamp == null) return Capability.ActionResult.fail(Map.of("why",
+                    "素材版本戳计算失败（不可读素材的具体文件名见上一行 [gates] 日志）"));
             out.put("assetStamp", stamp);
             String expected = Json.strOr(args, "expectedAssetStamp", null);
             if (expected != null && !expected.equals(stamp)) {
@@ -337,7 +357,16 @@ public final class GatesPlugin implements Capability {
                         String n = f.getFileName().toString().toLowerCase();
                         return n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg");
                     }).sorted(Comparator.comparing(f -> f.getFileName().toString())).toList();
-                    for (Path f : imgs) md.update(Proc.md5(f).getBytes());
+                    for (Path f : imgs) {
+                        String m = Proc.md5(f);
+                        // B10：md5 失败返回 null，直接 getBytes() 会 NPE 并被 catch 成笼统的
+                        // "素材版本戳计算失败"——定位不到是哪张图。判空 + 点名后再返回 null（仍 fail-closed）。
+                        if (m == null) {
+                            System.err.println("[gates] 素材版本戳失败：角色参考图不可读 → " + f);
+                            return null;
+                        }
+                        md.update(m.getBytes());
+                    }
                 }
             }
             StringBuilder b = new StringBuilder();

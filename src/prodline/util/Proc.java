@@ -46,11 +46,21 @@ public final class Proc {
                 t2.join(1000);
                 return new Out(-999, so.toString(), se + "\n[prodline] 超时(" + timeoutSec + "s)已强杀");
             }
-            t1.join(2000);
-            t2.join(2000);
+            // B6：进程已退出、流已 EOF，pump 会自然读完 —— 固定 2s 上限会在输出量大时
+            // 截断（stderrTail 看不全、ffmpeg 解析拿不到 Duration 行）。
+            joinPump(t1);
+            joinPump(t2);
             return new Out(p.exitValue(), so.toString(), se.toString());
         } catch (Exception e) {
             return new Out(-998, "", stack(e));
+        }
+    }
+
+    /** 等 pump 线程把流读完（带 10s 上限兜底：宁可截断也不hang死调用方）。 */
+    private static void joinPump(Thread t) {
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (t.isAlive() && System.currentTimeMillis() < deadline) {
+            try { t.join(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
         }
     }
 

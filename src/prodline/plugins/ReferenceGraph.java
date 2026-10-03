@@ -44,7 +44,12 @@ public final class ReferenceGraph {
         List<Object> shots = Json.arr(doc, "shots");
         Set<Object> ids = new HashSet<>();
         for (Object o : shots) {
-            Object id = ((Map<?, ?>) o).get("id");
+            // B14：非对象元素不得强转（旧实现 → CCE 冒到 action ERROR，看不出是哪一镜坏）
+            if (!(o instanceof Map<?, ?> m)) {
+                errors.add("shots 元素不是对象（分镜表结构非法）: " + clip(o));
+                continue;
+            }
+            Object id = m.get("id");
             if (id != null && !ids.add(id)) errors.add("镜头 id 重复: " + id);
         }
         out.put("shots", shots.size());
@@ -53,12 +58,12 @@ public final class ReferenceGraph {
         Map<String, Object> chars = doc.get("chars") instanceof Map<?, ?> c ? (Map<String, Object>) c : Map.of();
         int dialogues = 0;
         for (Object o : shots) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> shot = (Map<String, Object>) o;
+            if (!(o instanceof Map<?, ?>)) continue;   // 结构非法已在 ① 记账，不重复报
+            Map<String, Object> shot = castMap(o);
             if (!(shot.get("dialogue") instanceof List<?> dl)) continue;
             for (Object d : dl) {
                 if (!(d instanceof Map<?, ?> dm)) continue;
-                Object who = ((Map<?, ?>) dm).get("who");
+                Object who = dm.get("who");
                 dialogues++;
                 if (who != null && !chars.containsKey(String.valueOf(who))) {
                     errors.add("台词引用未声明角色: " + who + "（shot " + shot.get("id") + "）");
@@ -80,8 +85,11 @@ public final class ReferenceGraph {
                     List<Object> clips = Json.arr(e, "clips");
                     out.put("edlClips", clips.size());
                     for (Object o : clips) {
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> c = (Map<String, Object>) o;
+                        if (!(o instanceof Map<?, ?> cm)) {   // B14：非对象元素不得强转
+                            errors.add("clips 元素不是对象（剪辑单结构非法）: " + clip(o));
+                            continue;
+                        }
+                        Map<String, Object> c = castMap(cm);
                         long shot = Json.longOr(c, "shot", -1);
                         if (shot > shots.size()) {
                             errors.add("剪辑单引用不存在的镜头: shot " + shot + "（分镜表只有 " + shots.size() + " 镜）");
@@ -115,5 +123,13 @@ public final class ReferenceGraph {
             return Capability.ActionResult.fail(out);
         }
         return Capability.ActionResult.pass(out);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castMap(Object o) { return (Map<String, Object>) o; }
+
+    private static String clip(Object o) {
+        String s = String.valueOf(o);
+        return s.length() > 50 ? s.substring(0, 50) + "…" : s;
     }
 }

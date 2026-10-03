@@ -28,10 +28,18 @@ public final class EventBus implements AutoCloseable {
     private final ExecutorService thread = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "prodline-eventbus");
         t.setDaemon(true);
+        // B11：总线所属线程在"分发线程被创建"时确定，而不是由第一个 dispatch 调用者决定
+        // （旧实现：外来线程先调 dispatch ⇒ 它成了 dispatcher ⇒ 之后所有合法分发全抛）
+        dispatcher = t;
         return t;
     });
     private final Map<String, List<Consumer<Event>>> subs = new ConcurrentHashMap<>();
     private volatile Thread dispatcher;
+
+    /** 构造即创建分发线程：契约线程由总线自己定，外来线程永远抢不到。 */
+    public EventBus() {
+        thread.execute(() -> { });   // 空任务：只为触发工作线程创建（dispatcher 随之落定）
+    }
 
     /** 订阅。返回取消订阅句柄。 */
     public AutoCloseable on(String type, Consumer<Event> listener) {
@@ -49,7 +57,6 @@ public final class EventBus implements AutoCloseable {
 
     /** 分发。只许在分发线程调用（外来线程调用 = 抛错，反向自检见 SelfTest.T5）。 */
     public void dispatch(Event e) {
-        if (dispatcher == null) dispatcher = Thread.currentThread();
         if (Thread.currentThread() != dispatcher) {
             throw new IllegalStateException("EventBus.dispatch 只许在分发线程调用（当前: "
                     + Thread.currentThread().getName() + "）");

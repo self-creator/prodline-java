@@ -56,7 +56,12 @@ public final class StoryboardGate {
         int i = 0;
         for (Object o : shots) {
             i++;
-            Map<String, Object> shot = o instanceof Map<?, ?> m ? castMap(m) : Map.of();
+            // B14：非对象元素不得靠静默降级成空 Map（旧实现 → 只报 "visual 为空"，看不出表坏了）
+            if (!(o instanceof Map<?, ?> mm)) {
+                errors.add("shot " + i + ": 元素不是对象（分镜表结构非法）: " + clip(o));
+                continue;
+            }
+            Map<String, Object> shot = castMap(mm);
             String visual = String.valueOf(shot.getOrDefault("visual", "")).trim();
             if (visual.isEmpty()) errors.add("shot " + i + ": visual 为空");
             if (Json.longOr(shot, "frames", framesDefault) <= 0) errors.add("shot " + i + ": frames<=0");
@@ -100,7 +105,13 @@ public final class StoryboardGate {
             return Capability.ActionResult.fail(out);
         }
         // 素材版本凭据（供 G3 比对：gen 吃的分镜必须和验收时一致）
-        out.put("storyboardStamp", md5(Path.of(sbPath)));
+        // B9：戳不可读时一律 FAIL（与 G3 assetStamp 失败语义对齐；旧实现返回 "unreadable" 照常 PASS）
+        String stamp = md5(Path.of(sbPath));
+        if (stamp == null) {
+            out.put("why", "分镜表素材版本戳计算失败（不可读，不许当作已验收）: " + sbPath);
+            return Capability.ActionResult.fail(out);
+        }
+        out.put("storyboardStamp", stamp);
         return Capability.ActionResult.pass(out);
     }
 
@@ -140,12 +151,18 @@ public final class StoryboardGate {
         return Character.isLetterOrDigit(c); // '_' 与 '-' 同为分隔符（命名约定），不构成 ID 边界内的字符
     }
 
+    /** 失败返回 null（不是 "unreadable" 之类的占位串）——占位串会让调用方误读成"已验收"。 */
     private static String md5(Path f) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(Files.readAllBytes(f)));
         } catch (Exception e) {
-            return "unreadable";
+            return null;
         }
+    }
+
+    private static String clip(Object o) {
+        String s = String.valueOf(o);
+        return s.length() > 50 ? s.substring(0, 50) + "…" : s;
     }
 
     @SuppressWarnings("unchecked")

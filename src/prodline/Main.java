@@ -227,6 +227,55 @@ public final class Main {
         return true;
     }
 
+    /**
+     * 读 profile，并按**与编排守门同一套逻辑**把标准流 stages 注入进去。
+     *
+     * ⚠ 为什么必须有这个方法（B1 / 2026-10-03 缺陷）：
+     * verify / board 原先直接 `WorkflowEngine.parseStages(profile)`，但标准流 profile 里
+     * **本来就没有** workflow.stages —— 编排是系统资产（flows/）由守门注入的。
+     * 于是官方推荐的写法在两条只读命令上直接崩：
+     *     IllegalArgumentException: 缺对象字段: workflow
+     * 即「run 能跑、verify 却崩」，**交付总闸在标准用法下不可用**（verify 是上线前的总闸）。
+     *
+     * 现在 verify / board 与 run 共用同一个 profile 准备逻辑：同一份 profile 必然得到同一份 stages，
+     * 不会再出现"能跑不能验"的割裂。只读命令不做 lint 拒绝（那里不该拦），只负责把结构还原出来。
+     *
+     * @return 注入后的 profile；无法确定编排结构时返回 null（调用方据此返回退出码 2）
+     */
+    private static Map<String, Object> loadProfileWithFlow(String profilePath) throws Exception {
+        Map<String, Object> profile =
+                Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        Map<String, Object> flowDecl = profile.get("flow") instanceof Map<?, ?> f0
+                ? (Map<String, Object>) f0 : Map.of();
+        Map<String, Object> wfDecl = profile.get("workflow") instanceof Map<?, ?> w0
+                ? (Map<String, Object>) w0 : Map.of();
+        boolean hasAdhoc = !Json.arrOr(wfDecl, "stages").isEmpty();
+
+        if (flowDecl.isEmpty()) {
+            if (hasAdhoc) return profile;               // 自带编排：直接用
+            System.err.println("该 profile 未声明 flow，也没有自带 workflow.stages —— 无法确定它的编排结构。");
+            System.err.println("  修法：在 profile 加 {\"flow\":{\"name\":\"<标准流>\",\"version\":\"v1\"}}。可用标准流：");
+            printAvailableFlows("    ");
+            return null;
+        }
+        String name = Json.strOr(flowDecl, "name", "");
+        String ver = Json.strOr(flowDecl, "version", "");
+        var tplOpt = StandardFlows.find(StandardFlows.dir(), name, ver);
+        if (tplOpt.isEmpty()) {
+            System.err.println("未找到标准流: " + name + (ver.isEmpty() ? "" : "/" + ver) + "；可用：");
+            printAvailableFlows("    ");
+            return null;
+        }
+        var tpl = tplOpt.get();
+        Map<String, Object> argOverrides = flowDecl.get("args") instanceof Map<?, ?> ao
+                ? (Map<String, Object>) ao : Map.of();
+        Map<String, Object> wf = profile.get("workflow") instanceof Map<?, ?> w0
+                ? new LinkedHashMap<>((Map<String, Object>) w0) : new LinkedHashMap<>();
+        wf.put("stages", StandardFlows.inject(tpl, argOverrides));
+        profile.put("workflow", wf);
+        return profile;
+    }
+
     private static java.net.URI URI(String u) { return java.net.URI.create(u); }
 
     private static int runCmd(String[] a) throws Exception {
@@ -318,7 +367,13 @@ public final class Main {
                 runDir.resolve("run.lock"), java.nio.file.StandardOpenOption.CREATE,
                 java.nio.file.StandardOpenOption.WRITE);
         runLock = lockCh.tryLock();
-        if (runLock == null) { System.err.println("[lock] 该 runDir 已有进程在跑（run.lock 被持有）: " + runDir); return 3; }
+        if (runLock == null) {
+            System.err.println("[lock] 该 runDir 已有进程在跑（run.lock 被持有）: " + runDir);
+            // B12：双开分支返回前也要关掉文件通道 —— 进程退出时 OS 会兜底回收，
+            // 但长驻进程内这是实打实的资源泄漏，且会让锁文件句柄一直被占着。
+            try { lockCh.close(); } catch (Exception ignore) { /* 已拿不到锁，关不上就算了 */ }
+            return 3;
+        }
 
         EventBus bus = new EventBus();
         WorkflowEngine eng = null;
@@ -368,7 +423,10 @@ public final class Main {
             System.err.println("用法: board --profile <p.json> --runDir <runs/<runId>>");
             return 2;
         }
-        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        // ⚠ 必须走 loadProfileWithFlow：标准流 profile 没有 workflow.stages，
+        //   直接 parseStages 会崩（B1）。这道修复就是为了让「能跑」⇒「能验」。
+        Map<String, Object> profile = loadProfileWithFlow(profilePath);
+        if (profile == null) return 2;
         Path runDir = Path.of(runDirStr);
         Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
         String runId = runDir.getFileName().toString();
@@ -376,6 +434,9 @@ public final class Main {
         for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
         for (var row : ledger.read().rows()) {
             if (!"result".equals(String.valueOf(row.get("kind")))) continue;
+            // B15：台账若混入别的 runId（异常写入/手工拼接），不得污染本次结论
+            Object rid = row.get("runId");
+            if (rid != null && !String.valueOf(rid).equals(runId)) continue;
             byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
         }
         var dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runId);
@@ -392,15 +453,42 @@ public final class Main {
             System.err.println("用法: verify --profile <profile.json> --runDir <runs/<runId>>");
             return 2;
         }
-        Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+        // ⚠ 同 B1：走 loadProfileWithFlow 而不是裸 parseStages，否则标准流 profile 直接崩
+        Map<String, Object> profile = loadProfileWithFlow(profilePath);
+        if (profile == null) return 2;
         Path runDir = Path.of(runDirStr);
         Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
-        List<String> anomalies = ledger.anomalies(180);
+        List<String> anomalies = new java.util.ArrayList<>(ledger.anomalies(180));
+        // V3 复核（DeepSeek）：verify 是交付总闸，"注入标准流"可以宽松，
+        // 但**自带 workflow.stages 的 profile 必须照样过结构 lint** ——
+        // 否则"字段存在但语义非法"的结构问题会被推迟到运行期才爆，总闸形同虚设。
+        Map<String, Object> flowDecl0 = profile.get("flow") instanceof Map<?, ?> f0
+                ? (Map<String, Object>) f0 : Map.of();
+        if (!flowDecl0.isEmpty() && profile.get("workflow") instanceof Map<?, ?> wf0raw) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> wf0 = (Map<String, Object>) wf0raw;
+            if (!Json.arrOr(wf0, "stages").isEmpty()) {
+                var tplOpt = StandardFlows.find(StandardFlows.dir(),
+                        Json.strOr(flowDecl0, "name", ""), Json.strOr(flowDecl0, "version", ""));
+                if (tplOpt.isPresent()) {
+                    var lr = StandardFlows.lint(tplOpt.get(),
+                            new ArrayList<>(Json.arrOr(wf0, "stages")), null, java.util.Set.of());
+                    if (prodline.kernel.Capability.ActionResult.FAIL.equals(lr.status())) {
+                        System.out.println("  结构漂移: 自带 workflow.stages 与标准流不一致");
+                        anomalies.add("profile 自带 stages 与标准流 "
+                                + Json.strOr(flowDecl0, "name", "") + " 不一致（flow-drift）");
+                    }
+                }
+            }
+        }
         Map<String, String> byStage = new java.util.LinkedHashMap<>();
-        // 逐 stage 取该 run 最新结论（可能多 run 混一个台账？不会：每 run 一个 runDir）
+        String runId = runDir.getFileName().toString();
+        // 逐 stage 取该 run 最新结论（B15：按 runId 过滤，防止别的 run 混进同一份台账）
         for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
         for (var row : ledger.read().rows()) {
             if (!"result".equals(String.valueOf(row.get("kind")))) continue;
+            Object rid = row.get("runId");
+            if (rid != null && !String.valueOf(rid).equals(runId)) continue;
             byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
         }
         System.out.println("── verify " + runDir);

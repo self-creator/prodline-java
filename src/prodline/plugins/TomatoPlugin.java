@@ -113,6 +113,32 @@ public final class TomatoPlugin implements Capability {
         return s.contains("“") || s.contains("”") || s.contains("\"");
     }
 
+    /**
+     * 引号剥离器：把台词（引号内）剥掉，只留叙述层再送检。
+     *
+     * B3 复检实证：旧实现"行内任一引号 → 整行豁免"，于是 `他挂好了钩子，说"这是钩子"`
+     * 这种"引号外有叙述层术语/对读者喊话"的行整行被跳过 → 漏检。剥段后叙述层照检。
+     *
+     * 跨行引号：引号状态跨行延续（台词跨段落时，续行行首即在引号内），
+     * 既不把续行台词误判成叙述层（误报），也不把引号外的叙述层吞掉（漏报）。
+     */
+    private static final class QuoteStripper {
+        private boolean inFull;  // 全角 “…”
+        private boolean inHalf;  // 半角 "…"（半角引号兼作开/闭）
+
+        String narrative(String s) {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '“') { inFull = true; continue; }
+                if (c == '”') { inFull = false; continue; }   // 续行台词的闭合：此前已在引号内
+                if (c == '"') { inHalf = !inHalf; continue; }
+                if (!inFull && !inHalf) b.append(c);
+            }
+            return b.toString();
+        }
+    }
+
     // ── tomato.wordCount ────────────────────────────────────────────────────
     // args: { textDir, minChars=2200, hardMin=1000, hardMax=50000 }
     public static Capability.ActionResult wordCount(Map<String, Object> args) {
@@ -184,6 +210,7 @@ public final class TomatoPlugin implements Capability {
                 boolean skip = false;
                 for (String ex : exempt) if (c.file().getFileName().toString().contains(ex)) { skip = true; break; }
                 if (skip) continue;  // 已发布章节豁免（不可改，历史遗留不拦新增）
+                QuoteStripper qs = new QuoteStripper();  // 引号状态按章延续（跨行台词）
                 for (String t : c.body()) {
                     // 半角引号 = 排版卫生问题 → 只警告不拦（批量改已发布章节违反发布额度纪律）
                     if (t.contains("\"")) warnHalfQuote++;
@@ -204,21 +231,24 @@ public final class TomatoPlugin implements Capability {
                             }
                         }
                     }
-                    if (quoted(t)) continue; // 引号内台词合法
+                    // 引号内台词对术语合法 → 剥掉引号段，只把叙述层送检
+                    // （B3：旧实现"行内任一引号→整行豁免"，引号外的术语/喊话全漏检）
+                    String narr = qs.narrative(t);
+                    if (narr.isBlank()) continue;
                     for (String term : BANNED_TERMS) {
                         if (term.equals("钩子")) {
-                            if (hookTerm(t)) {
+                            if (hookTerm(narr)) {
                                 bad.add("第" + c.no() + " 章 术语泄漏[钩子]: " + clip(t));
                                 break;
                             }
                             continue;
                         }
-                        if (t.contains(term)) {
+                        if (narr.contains(term)) {
                             bad.add("第" + c.no() + " 章 术语泄漏[" + term + "]: " + clip(t));
                             break;
                         }
                     }
-                    if (t.contains("读者") || t.contains("看官")) {
+                    if (narr.contains("读者") || narr.contains("看官")) {
                         bad.add("第" + c.no() + " 章 叙述层对读者喊话: " + clip(t));
                     }
                 }
@@ -383,7 +413,6 @@ public final class TomatoPlugin implements Capability {
             if (c < '0' || c > '9') { allDigit = false; break; }
         }
         if (allDigit) return Integer.parseInt(t);
-        String digits = "零〇一二三四五六七八九";
         int qian = t.indexOf('千');
         if (qian >= 0) {
             int head = qian == 0 ? 1 : digitOf(t.charAt(0));
@@ -413,8 +442,11 @@ public final class TomatoPlugin implements Capability {
     }
 
     private static int digitOf(char c) {
-        int i = "零一二三四五六七八九".indexOf(c);
-        return i < 0 ? -1 : i;
+        // '〇' 显式为 0：不能靠 indexOf 排位（"零〇一二…" 里 '〇' 会落在索引 1 → 被读成 1，
+        // 于是「第〇五章」解析成 1）。B4 复检实证。
+        if (c == '〇' || c == '零') return 0;
+        int i = "一二三四五六七八九".indexOf(c);
+        return i < 0 ? -1 : i + 1;
     }
 
     private static String clip(String s) {

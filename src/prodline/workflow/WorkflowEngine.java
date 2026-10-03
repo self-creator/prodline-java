@@ -34,6 +34,10 @@ import java.util.concurrent.TimeUnit;
  */
 public final class WorkflowEngine implements AutoCloseable {
 
+    /** 占位符前缀。单点定义：替换、报错、查找都引用它，不再各处写字面量。
+     *  ⚠ 包级可见是刻意的：StandardFlows 的键名收集是这里的**镜像**，必须共用同一份定义。 */
+    static final String PREFIX = "@paths.";
+
     public record StageDef(String id, String action, Map<String, Object> args,
                            List<String> waits, List<String> emits, boolean optional) {}
 
@@ -90,29 +94,144 @@ public final class WorkflowEngine implements AutoCloseable {
      *   dry-run 发现不了（它不执行命令），实跑第一秒就炸「项目根不存在：@paths.capProject」。
      *   ⇒ 教训：占位符替换必须按**子串**做；且 dry-run 通过**不足以**证明绑定正确。
      */
-    private static Object substString(String s, Map<String, Object> paths) {
-        if (!s.contains("@paths.")) return s;
+    private static String substString(String s, Map<String, Object> paths) {
+        if (!s.contains(PREFIX)) return s;
         StringBuilder sb = new StringBuilder(s);
-        int guard = 0;
-        while (guard++ < 64) {
-            int i = sb.indexOf("@paths.");
+        int pos = 0;
+        while (true) {
+            int i = sb.indexOf(PREFIX, pos);
             if (i < 0) break;
-            int start = i + "@paths.".length();
-            int end = start;
-            while (end < sb.length()) {
-                char c = sb.charAt(end);
-                if (c == '/' || c == '\\' || c == '.' || c == ' ' || c == ',' || c == '*' || c == '=') break;
-                end++;
+
+            // ① 转义：`@@paths.x` 表示**字面量** "@paths.x"。
+            //    没有转义机制的话，模板里任何合法的字面占位符文本（说明文字、
+            //    社交句柄式的写法）都会被强制当成引用、然后在缺键时直接报错 ——
+            //    原可运行的批次会因此根本起不来（三家一致要求补转义）。
+            if (i > 0 && sb.charAt(i - 1) == '@') {
+                sb.delete(i, i + 1);                 // 吃掉一个 '@'，保留字面文本
+                pos = i + 1;                         // 定位到该字面文本之后继续扫描
+                continue;
             }
-            if (end == start) break;                       // "@paths." 后无键名：不猜，原样留
+
+            int start = i + PREFIX.length();
+            int end = start;
+            // ② 键名用**白名单**（只允许标识符字符），不是黑名单。
+            //   黑名单版列了一串"终止符"（/ \ . 空格 , * =），漏了 "&"，
+            //   于是 "A=@paths.root&B=@paths.suffix" 被扫成一个不存在的键 "root&B"
+            //   ⇒ 当场被本仓库 selftest 抓包。白名单不会漏新的分隔符。
+            while (end < sb.length() && isKeyChar(sb.charAt(end))) end++;
+            if (end == start) {
+                throw new IllegalArgumentException(
+                        "占位符缺键名：紧跟 " + PREFIX + " 之后没有合法键名，无法确定它引用哪个 path；原文：" + redact(s));
+            }
             String key = sb.substring(start, end);
-            Object rep = paths.get(key);
-            if (rep == null) break;                        // 未绑定：留给 flow.resolve 报错，不静默吞
-            String rs = String.valueOf(rep);
-            if (rs.contains("@paths.")) break;             // 防自引用无限展开
+
+            // ③ 截断处必须说得清：**静默截断造出坏串**比直接报错难查十倍。
+            //    想把键写成 scene-name 时，白名单会把它切成 "scene"；若 "scene" 恰好
+            //    已绑定，就会替换成 "<值>-name" 这种半截坏串且不吭声。
+            //    ⇒ 键名后紧跟的字符必须是明确的分隔/收尾形态，其余一律报错。
+            char trailing = end < sb.length() ? sb.charAt(end) : '\0';
+            if (trailing != '\0' && TRAIL_OK.indexOf(trailing) < 0) {
+                throw new IllegalArgumentException(
+                        "占位符 " + PREFIX + key + " 的键名后紧跟了非法字符 '" + trailing + "'："
+                                + "键名只允许字母/数字/下划线（要写字面量请转义为 \"@" + PREFIX + key
+                                + "\"）；原文：" + redact(s));
+            }
+
+            // ④ 未绑定 → 当场说清，绝不把半替换的串往下传。
+            //    初版这里写的是 `break`：一个未绑定键会让**同一个字符串后面所有合法
+            //    占位符跟着不被替换**（静默半替换），且上层完全无感知。
+            if (!paths.containsKey(key)) {
+                throw new IllegalArgumentException(
+                        "占位符 " + PREFIX + key + " 未绑定：profile 的 paths 中没有这个键"
+                                + "（可用键共 " + paths.size() + " 个：" + String.join("、", paths.keySet())
+                                + "）；原文：" + redact(s));
+            }
+            String rs = String.valueOf(paths.get(key));
+            // ⑤ pos 推到替换结果末尾之后 ⇒ 替换进去的值本身若含 "@paths."，
+            //    不会被再次解析（防自引用无限展开，也防「值里的内容反过来当引用」）。
             sb.replace(i, end, rs);
+            pos = i + rs.length();
         }
         return sb.toString();
+    }
+
+    /** 键名之后允许紧跟的字符（用来区分「正常分隔」与「键名疑似写错」）。 */
+    private static final String TRAIL_OK = " \t\r\n/\\.,*=&\"':;)]}#%!";
+
+    /**
+     * 报错信息里回显原文时要脱敏：原文可能含内网绝对路径，直接打进日志/台账
+     * 等于把路径布局外泄（2026-10-03 复核提出）。
+     * 识别并替换四类路径形态（V3 复核补全）：盘符段、UNC 段、POSIX 绝对段、scheme:// 段；
+     * **不用正则**（本机 JDK 正则引擎有既有环境问题 T12，且规避该依赖）。
+     * ⚠ 注释里不要写出盘符形状的字面样例 —— T20 协议洁净会把它当成 src/ 里的盘符直接判红。
+     */
+    private static String redact(String s) {
+        if (s == null) return "(null)";
+        StringBuilder out = new StringBuilder();
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            boolean hit = false;
+            // ① 盘符段：字母 + 冒号 + 斜杠类
+            if (i + 2 < n && isAsciiLetter(s.charAt(i)) && s.charAt(i + 1) == ':'
+                    && (s.charAt(i + 2) == '\\' || s.charAt(i + 2) == '/')) {
+                hit = true;
+            }
+            // ② UNC 段：双反斜杠开头
+            else if (i + 1 < n && s.charAt(i) == '\\' && s.charAt(i + 1) == '\\') {
+                hit = true;
+            }
+            // ③ POSIX 绝对段：空白/引号/串首后的 / 开头（避免把普通斜杠词当路径）
+            else if (s.charAt(i) == '/'
+                    && (i == 0 || isPathSep(s.charAt(i - 1)))) {
+                hit = true;
+            }
+            // ④ scheme 段：字母序列后跟 冒号+双斜杠（file 等协议形态）
+            else if (isSchemeStart(s, i)) {
+                hit = true;
+            }
+            if (hit) {
+                int j = i;
+                while (j < n) {
+                    char c = s.charAt(j);
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\''
+                            || c == ',' || c == ';') break;
+                    j++;
+                }
+                out.append("[PATH]");
+                i = j;
+            } else {
+                out.append(s.charAt(i));
+                i++;
+            }
+        }
+        // 截断改为"首尾保留"：只留头部会把半段路径留在尾部，反而拼出可疑段（V3 复核）
+        return out.length() <= 160 ? out.toString()
+                : out.substring(0, 100) + "…(中略)…" + out.substring(out.length() - 40);
+    }
+
+    /** 是否处于"可以作为路径起点"的前置语境（串首、空白、引号、括号之后）。 */
+    private static boolean isPathSep(char prev) {
+        return prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' || prev == '"'
+                || prev == '\'' || prev == '(' || prev == '[' || prev == '{' || prev == '=';
+    }
+
+    /** scheme 段判定：从 i 起是纯字母序列，且其后紧跟 冒号+双斜杠。 */
+    private static boolean isSchemeStart(String s, int i) {
+        int k = i;
+        while (k < s.length() && isAsciiLetter(s.charAt(k))) k++;
+        return k > i && k + 2 < s.length()
+                && s.charAt(k) == ':' && s.charAt(k + 1) == '/' && s.charAt(k + 2) == '/';
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    /** 键名允许出现哪些字符（白名单：字母/数字/下划线）。选型理由见 substString 内注释。
+     *  ⚠ 包级可见同理：键名规则必须与 StandardFlows 的收集器是同一份。 */
+    static boolean isKeyChar(char c) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     }
 
     private final EventBus bus;
@@ -139,7 +258,7 @@ public final class WorkflowEngine implements AutoCloseable {
         this.runId = runId;
         for (StageDef s : stageDefs) {
             stages.put(s.id(), s);
-            state.put(s.id(), "PENDING");
+            setState(s.id(), "PENDING");
         }
         subscription = bus.on("*", e -> worker.execute(() -> onEvent(e)));
         this.resumeSkip = List.copyOf(resumeSkip);
@@ -153,7 +272,7 @@ public final class WorkflowEngine implements AutoCloseable {
             for (String id : resumeSkip) {
                 StageDef s = stages.get(id);
                 if (s == null) throw new IllegalArgumentException("--skip/--fromStage 指定了不存在的 stage: " + id);
-                state.put(id, "SKIP");
+                setState(id, "SKIP");
                 received.add(doneType(id));
                 ledger.intent(runId, id);
                 ledger.result(runId, id, "SKIP", Map.of("why", "assumed-pass(resume)"));
@@ -188,7 +307,7 @@ public final class WorkflowEngine implements AutoCloseable {
     }
 
     private void runStage(StageDef s) {
-        state.put(s.id(), "RUNNING");
+        setState(s.id(), "RUNNING");
         ledger.intent(runId, s.id());
         Capability.Action a = actions.get(s.action());
         Capability.ActionResult r;
@@ -206,23 +325,23 @@ public final class WorkflowEngine implements AutoCloseable {
         switch (r.status()) {
             case Capability.ActionResult.PASS -> {
                 ledger.result(runId, s.id(), "PASS", data);
-                state.put(s.id(), "PASS");
+                setState(s.id(), "PASS");
                 publishDone(s, false);
             }
             case Capability.ActionResult.SKIP -> {
                 ledger.result(runId, s.id(), "SKIP", data);
-                state.put(s.id(), "SKIP");
+                setState(s.id(), "SKIP");
                 publishDone(s, true);
             }
             default -> { // FAIL / ERROR
                 if (s.optional()) {
                     data.put("why", data.getOrDefault("why", "") + "（optional=true，失败降级为 SKIP 继续）");
                     ledger.result(runId, s.id(), "SKIP", data);
-                    state.put(s.id(), "SKIP");
+                    setState(s.id(), "SKIP");
                     publishDone(s, true);
                 } else {
                     ledger.result(runId, s.id(), r.status(), data);
-                    state.put(s.id(), "FAIL");
+                    setState(s.id(), "FAIL");
                     outcome = "FAILED";
                     bus.publish(EventBus.Event.of(failedType(s.id()), runId, data));
                     publishBlocked();
@@ -243,7 +362,7 @@ public final class WorkflowEngine implements AutoCloseable {
     private void publishBlocked() {
         for (StageDef s : stages.values()) {
             if ("PENDING".equals(state.get(s.id()))) {
-                state.put(s.id(), "SKIP");
+                setState(s.id(), "SKIP");
                 ledger.intent(runId, s.id());
                 ledger.result(runId, s.id(), "SKIP", Map.of("why", "blocked by earlier failure"));
             }
@@ -252,8 +371,37 @@ public final class WorkflowEngine implements AutoCloseable {
 
     /** 等待工作流结束，返回最终 outcome：DONE / FAILED / RUNNING(超时)。 */
     public String await(long timeoutSec) throws InterruptedException {
-        finished.await(timeoutSec, TimeUnit.SECONDS);
+        if (!finished.await(timeoutSec, TimeUnit.SECONDS)) {
+            // B16：超时 ≠ 只有一句"超时"。最常见的死因是 waits 引用了**永不发生**的
+            // 事件（拼写错 / 阶段被删 / 事件名与 stage.id 不一致），链路永远 PENDING。
+            // 把"还卡在哪、各自在等什么"列出来，才不用人工对着流程图猜。
+            List<String> stuck = new ArrayList<>();
+            synchronized (state) {
+                for (var e : state.entrySet()) {
+                    if (!"PENDING".equals(e.getValue())) continue;
+                    StageDef sd = stages.get(e.getKey());
+                    stuck.add(e.getKey() + "（等: " + (sd == null ? "?" : sd.waits()) + "）");
+                }
+            }
+            System.err.println("[engine] await 超时(" + timeoutSec + "s) 仍未结束的 stage"
+                    + (stuck.isEmpty() ? "：无 PENDING（可能是收尾线程仍在写台账）" : "："));
+            for (String s : stuck) System.err.println("  - " + s);
+        }
         return outcome;
+    }
+
+    /**
+     * 唯一的 state 写入口 —— 读写必须同一把锁。
+     *
+     * ⚠ 为什么要收口（B2 / 2026-10-03）：原先 7 处写入全在引擎 worker 线程里
+     * 裸写 LinkedHashMap，而 `state()` 虽加了 `synchronized (state)`，
+     * **锁只拦住了读者之间，拦不住读者 × 写者** —— 既可能读到过期状态，
+     * 也可能在 copyOf 途中撞上 ConcurrentModificationException。
+     * 现在所有写入都经这里与 `state()` 共用同一把锁。
+     * （没有改成 ConcurrentHashMap：state 要保持 stage 声明顺序给看板用。）
+     */
+    private void setState(String id, String status) {
+        synchronized (state) { state.put(id, status); }
     }
 
     public Map<String, String> state() {

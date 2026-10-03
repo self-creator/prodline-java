@@ -187,7 +187,14 @@ public final class Json {
             if (t.indexOf('.') < 0 && t.indexOf('e') < 0 && t.indexOf('E') < 0) {
                 try { return Long.parseLong(t); } catch (Exception ignore) { /* 落到 double */ }
             }
-            double d = Double.parseDouble(t);
+            double d;
+            try {
+                d = Double.parseDouble(t);
+            } catch (NumberFormatException e) {
+                // B8：裸 NFE 没有 JSON 定位信息；回退到数值起点再报错，上下文才对得上
+                i = st;
+                throw err("非法数值: " + t);
+            }
             if (Double.isInfinite(d) || Double.isNaN(d)) throw err("数值溢出: " + t);
             return d;
         }
