@@ -144,15 +144,40 @@ public final class Main {
         String profilePath = argValue(a, "--profile");
         if (profilePath == null) { System.err.println("用法: run --profile <profile.json> [--fromStage id] [--skip a,b]"); return 2; }
         Map<String, Object> profile = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
-        String runId = TimeStamp() + "-" + Integer.toHexString(ThreadLocalRandom.current().nextInt(0xFFFF));
-        Path runsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
-        Path runDir = runsRoot.resolve(runId);
-        Files.createDirectories(runDir);
-
         List<String> skip = new ArrayList<>();
         String from = argValue(a, "--fromStage");
         String skipArg = argValue(a, "--skip");
         if (skipArg != null) for (String s : skipArg.split(",")) skip.add(s.trim());
+        // --resume <runDir>：从台账重建已完成集合（只信 result），替代人工 --skip 记忆（V1 复检 DeepSeek 高危项）
+        String resumeDir = argValue(a, "--resume");
+        String resumeRunId = null;
+        if (resumeDir != null) {
+            Path rl = Path.of(resumeDir, "ledger.jsonl");
+            if (!Files.exists(rl)) { System.err.println("--resume 台账不存在: " + rl); return 2; }
+            resumeRunId = Path.of(resumeDir).getFileName().toString();
+            Ledger rl2 = new Ledger(rl);
+            int doneCnt = 0;
+            List<String> rerunStages = new ArrayList<>();
+            // V2 复检（三家一致）：只有 PASS 才算已完成——ERROR/SKIP(blocked)/FAIL 一律重跑
+            for (var e : rl2.lastStatuses(resumeRunId).entrySet()) {
+                if ("PASS".equals(e.getValue())) { skip.add(e.getKey()); doneCnt++; }
+                else rerunStages.add(e.getKey() + "=" + e.getValue());
+            }
+            System.out.println("[resume] " + resumeDir + "：已完成 " + doneCnt + " 个 stage（仅 PASS；"
+                    + "重跑: " + rerunStages + "）");
+        }
+        String runId = TimeStamp() + "-" + Integer.toHexString(ThreadLocalRandom.current().nextInt(0xFFFF));
+        if (resumeRunId != null) runId = resumeRunId;  // resume 复用原 runId（台账连续，verify 聚合不断裂）
+        Path runsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
+        Path runDir = Path.of(resumeDir != null ? resumeDir : runsRoot.resolve(runId).toString());
+        Files.createDirectories(runDir);
+        // run 级锁（V2 复检 GLM：双开并发追加会交错损坏 JSONL）——进程存活期间持有，结束释放
+        java.nio.channels.FileLock runLock;
+        java.nio.channels.FileChannel lockCh = java.nio.channels.FileChannel.open(
+                runDir.resolve("run.lock"), java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE);
+        runLock = lockCh.tryLock();
+        if (runLock == null) { System.err.println("[lock] 该 runDir 已有进程在跑（run.lock 被持有）: " + runDir); return 3; }
         List<prodline.workflow.WorkflowEngine.StageDef> stages = WorkflowEngine.parseStages(profile);
         if (from != null) {
             boolean seen = false;
@@ -249,10 +274,13 @@ public final class Main {
         System.out.println("── verify " + runDir);
         for (var e : byStage.entrySet()) System.out.printf("  %-10s %s%n", e.getKey(), e.getValue() == null ? "MISSING" : e.getValue());
         if (!anomalies.isEmpty()) { System.out.println("  台账异常: " + anomalies); return 1; }
-        boolean allPass = byStage.values().stream().allMatch(s -> "PASS".equals(s) || "SKIP".equals(s));
+        // V1 复检（三家一致）：SKIP（assumed-pass/blocked）≠ 验过——不计入可交付，进 limitations
+        boolean allPass = byStage.values().stream().allMatch(s -> "PASS".equals(s));
         System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
         Map<String, Map<String, Object>> dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runDir.getFileName().toString());
         List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
+        List<String> fo = prodline.workflow.Limitations.failOverridden(ledger, runDir.getFileName().toString());
+        if (!fo.isEmpty()) lims.add("曾有 stage FAIL 后被重跑覆盖为 PASS（需人工确认修复真实成立）: " + fo);
         System.out.println("  本次没证明什么:");
         if (lims.isEmpty()) System.out.println("    （无——所有可验项均已验）");
         else for (String l : lims) System.out.println("    - " + l);

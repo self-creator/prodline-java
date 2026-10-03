@@ -116,12 +116,28 @@ public final class StoryboardGate {
     }
 
     private static boolean sceneAssetExists(Path dir, String src) {
+        // 边界匹配（V1 复检 DeepSeek：contains 会把 src=1 匹配到 场景10）——
+        // 规则：去掉扩展名后 整名等于 src，或 src 以「非字母数字字符为界」出现在文件名里
         try (DirectoryStream<Path> ls = Files.newDirectoryStream(dir)) {
             for (Path p : ls) {
-                if (p.getFileName().toString().contains(src)) return true;
+                String n = p.getFileName().toString();
+                String base = n.contains(".") && !n.startsWith(".") ? n.substring(0, n.lastIndexOf('.')) : n;
+                if (base.equals(src)) return true;
+                int i = base.indexOf(src);
+                while (i >= 0) {
+                    boolean leftOk = i == 0 || !isWordChar(base.charAt(i - 1));
+                    int end = i + src.length();
+                    boolean rightOk = end >= base.length() || !isWordChar(base.charAt(end));
+                    if (leftOk && rightOk) return true;
+                    i = base.indexOf(src, i + 1);
+                }
             }
         } catch (Exception ignore) { }
         return false;
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c); // '_' 与 '-' 同为分隔符（命名约定），不构成 ID 边界内的字符
     }
 
     private static String md5(Path f) {

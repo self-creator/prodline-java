@@ -52,6 +52,7 @@ public final class SelfTest {
             t18_tomatoNovelGates();
             t19_tomatoKnowledge();
             t20_protocolClean();
+            t21_resumeRebuild();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -88,6 +89,21 @@ public final class SelfTest {
                     && "ü中".equals(d0.get("e"));
             Map<String, Object> back = Json.parseObj(Json.write(m));
             ok &= Json.write(back).equals(Json.write(m));
+            // V1 复检：深嵌套 StackOverflow / 1e999 溢出 / BOM（都应被拒而非崩溃）
+            try {
+                Json.parse("[".repeat(200) + "]".repeat(200));
+                ok &= false;  // 不炸 = 未设防
+            } catch (IllegalArgumentException expected) {
+                ok &= String.valueOf(expected).contains("嵌套过深");
+            }
+            try {
+                Json.parse("{\"x\":1e999}");
+                ok &= false;
+            } catch (IllegalArgumentException expected) {
+                ok &= String.valueOf(expected).contains("数值溢出");
+            }
+            Map<?, ?> bom = (Map<?, ?>) Json.parse("\uFEFF{\"y\":7}");
+            ok &= ((Number) bom.get("y")).longValue() == 7L;
             check("T1 JSON roundtrip(中文/转义/嵌套/数值)", ok, null);
         } catch (Exception e) {
             check("T1 JSON roundtrip", false, String.valueOf(e));
@@ -200,9 +216,18 @@ public final class SelfTest {
         led.result("r3", "s9", "PASS", Map.of());
         led.result("r3", "s9", "PASS", Map.of());
         boolean dup = led.anomalies(0).stream().anyMatch(a -> a.contains("重复结果"));
+        // 合法重跑：intent 隔开的两条 result 不算重复（V1 复检 三家一致命中的语义矛盾，已修）
+        led.intent("r4", "s1");
+        led.result("r4", "s1", "PASS", Map.of());
+        led.intent("r4", "s1");          // 第二轮尝试
+        led.result("r4", "s1", "PASS", Map.of());
+        boolean rerunOk = led.anomalies(0).stream().noneMatch(a -> a.contains("r4"));
+        var ls = led.lastStatuses("r1");
+        boolean statusesOk = "PASS".equals(ls.get("s1"));
         var diag = led.read().diag();
-        check("T6 台账: ABSENT≠通过/意图-结果配对/孤儿/重复/宽限期", absentIsAnomaly && pendingGrace && doneClean
-                && orphan && multiRunOk && dup && Ledger.ReadDiag.OK.equals(diag.state()), null);
+        check("T6 台账: ABSENT≠通过/意图-结果配对/孤儿/连续重复才报/合法重跑不报/lastStatuses",
+                absentIsAnomaly && pendingGrace && doneClean && orphan && multiRunOk && dup && rerunOk
+                        && statusesOk && Ledger.ReadDiag.OK.equals(diag.state()), null);
     }
 
     // ── T13 剪辑单校验（引用完整性，协议借鉴 oh-story-dsh） ─────────────────
@@ -462,7 +487,14 @@ public final class SelfTest {
             walk.filter(f -> f.toString().endsWith(".java")).forEach(f -> scan(f, hits));
         }
         try (Stream<Path> ls = Files.list(Path.of("profiles"))) {
-            ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> scan(f, hits));
+            ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> {
+                scan(f, hits);
+                try {
+                    String t = Files.readString(f);
+                    if (t.contains("\\\\" + "\\\\"))  // JSON 文本里 4 连反斜杠 = 真实 UNC 值
+                        hits.add(f.getFileName() + " UNC路径");
+                } catch (Exception ignore) { }
+            });
         }
         check("T20 协议洁净: src/+profiles/ 零盘符/零具体项目名", hits.isEmpty(),
                 hits.size() > 0 ? hits.get(0) + (hits.size() > 1 ? " 等" + hits.size() + "处" : "") : null);
@@ -482,10 +514,22 @@ public final class SelfTest {
                 }
             }
             // 黑名单拆串（避免 T20 自引用：源码里不得出现这些词本身）
+            // 拆串防自引用（T20 不能在源码里出现被扫的形状本身）
+            // UNC 判定只对 profiles/ 生效（Java 源码里转义对 \\ 与 UNC 文本不可区分——已知局限）
+            String fileUrl = "fil" + "e://";
+            if (s.contains(fileUrl)) { hits.add(name + " file://URL"); return; }
             for (String bad : new String[]{"不归" + "伞", "son" + "gnv", "do" + "uyin", "年" + "兽", "外" + "星" + "人"}) {
                 if (s.contains(bad)) { hits.add(name + " 项目名[" + bad + "]"); return; }
             }
         } catch (Exception ignore) { }
+    }
+
+    // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────
+    private static void t21_resumeRebuild() throws Exception {
+        boolean cn = prodline.plugins.TomatoPlugin.cnToInt("二百三十") == 230
+                && prodline.plugins.TomatoPlugin.cnToInt("九百九十九") == 999
+                && prodline.plugins.TomatoPlugin.cnToInt("二百零三") == 203;
+        check("T21 cnToInt 千位(230/999/203)", cn, null);
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

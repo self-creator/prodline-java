@@ -114,17 +114,23 @@ public final class Ledger {
         Map<String, Instant> intents = new HashMap<>();
         Map<String, Integer> resultCount = new HashMap<>();
         Map<String, String> resultStatus = new HashMap<>();
+        Map<String, Boolean> consecutiveDup = new HashMap<>();
+        String prevKind = null, prevKey = null;
         for (Map<String, Object> row : r.rows()) {
             String kind = String.valueOf(row.get("kind"));
             String runId = String.valueOf(row.get("runId"));
             String stage = String.valueOf(row.get("stage"));
             String k = key(runId, stage);
             if ("intent".equals(kind)) {
-                intents.putIfAbsent(k, parseTs(row.get("ts")));
+                // 新 intent = 新一轮尝试的开始（合法重跑：intent 隔开的两条 result 不是重复）
+                intents.put(k, parseTs(row.get("ts")));
             } else if ("result".equals(kind)) {
                 resultCount.merge(k, 1, Integer::sum);
                 resultStatus.put(k, String.valueOf(row.get("status")));
+                // 相邻判定：上一行同 key 且也是 result → 连续无新 intent 的重复
+                if ("result".equals(prevKind) && k.equals(prevKey)) consecutiveDup.put(k, true);
             }
+            prevKind = kind; prevKey = k;
         }
         long nowMs = System.currentTimeMillis();
         for (var e : intents.entrySet()) {
@@ -133,10 +139,26 @@ public final class Ledger {
             if (ageMs > graceMinutes * 60_000) out.add("有意图无结果(超宽限): " + e.getKey());
         }
         for (var e : resultCount.entrySet()) {
-            if (e.getValue() > 1) out.add("重复结果(" + e.getValue() + "次): " + e.getKey());
+            // 重复结果 = 同 stage **连续**两条 result（中间无新 intent = 没有新尝试却再出结论）
+            // 合法重跑（intent 隔开的多条 result）不算——V1 复检 三家一致命中的语义矛盾，已修
+            if (Boolean.TRUE.equals(consecutiveDup.get(e.getKey())))
+                out.add("重复结果(连续无新intent): " + e.getKey());
             if (!intents.containsKey(e.getKey())) out.add("孤儿结果: " + e.getKey());
         }
         // 注意：FAIL/ERROR 结论是台账里的合法记录（交付判定走 verify 的状态表），不算证据链异常。
+        return out;
+    }
+
+    /** 各 stage 的**最后一条** result 状态（--resume 重建事件集用；无 result 的 stage 不在表内）。 */
+    public Map<String, String> lastStatuses(String runId) {
+        Map<String, String> out = new LinkedHashMap<>();
+        ReadOut r = read();
+        if (!ReadDiag.OK.equals(r.diag().state())) return out;
+        for (Map<String, Object> row : r.rows()) {
+            if (!"result".equals(String.valueOf(row.get("kind")))) continue;
+            if (!runId.equals(String.valueOf(row.get("runId")))) continue;
+            out.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
+        }
         return out;
     }
 

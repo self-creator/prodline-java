@@ -86,7 +86,13 @@ public final class TomatoPlugin implements Capability {
     /** 含符口径：剔除所有空白字符后的长度。 */
     static int symbolCount(String s) {
         int n = 0;
-        for (int i = 0; i < s.length(); i++) if (!Character.isWhitespace(s.charAt(i))) n++;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isWhitespace(c)) continue;
+            // 零宽/软连字符注水（V2 复检 GLM）：对平台口径不可见，不计入
+            if (c == '\u200B' || c == '\u200C' || c == '\u200D' || c == '\uFEFF' || c == '\u00AD') continue;
+            n++;
+        }
         return n;
     }
 
@@ -126,6 +132,7 @@ public final class TomatoPlugin implements Capability {
                 n += symbolCount(c.header());  // 章标题计字
                 for (String l : c.body()) n += symbolCount(l);
                 total += n;
+                if (c.no() < 0) bad.add("章号解析失败: " + c.file().getFileName() + "「" + c.title() + "」");
                 Integer prev = seen.put(c.no(), n);
                 if (prev != null) bad.add("重章 第" + c.no() + " 章（" + c.file().getFileName() + "）");
                 if (n < hardMin) bad.add("第" + c.no() + " 章 " + n + " 字 < 平台下限 " + hardMin + "（无法发布）");
@@ -272,7 +279,16 @@ public final class TomatoPlugin implements Capability {
             if (c < '0' || c > '9') { allDigit = false; break; }
         }
         if (allDigit) return Integer.parseInt(t);
-        String digits = "零一二三四五六七八九";
+        String digits = "零〇一二三四五六七八九";
+        int qian = t.indexOf('千');
+        if (qian >= 0) {
+            int head = qian == 0 ? 1 : digitOf(t.charAt(0));
+            int rest = 0;
+            String tail = t.substring(qian + 1);
+            if (tail.startsWith("零")) tail = tail.substring(1);
+            if (!tail.isEmpty()) rest = cnToInt(tail);
+            return head * 1000 + rest;
+        }
         int bai = t.indexOf('百');
         if (bai >= 0) {
             int head = bai == 0 ? 1 : digitOf(t.charAt(0));
@@ -288,7 +304,8 @@ public final class TomatoPlugin implements Capability {
             int tail = shi + 1 < t.length() ? digitOf(t.charAt(shi + 1)) : 0;
             return head * 10 + tail;
         }
-        return digitOf(t.charAt(0));
+        int d = digitOf(t.charAt(0));
+        return d < 0 ? -1 : d;
     }
 
     private static int digitOf(char c) {

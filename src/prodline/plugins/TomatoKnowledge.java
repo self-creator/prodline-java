@@ -96,6 +96,15 @@ public final class TomatoKnowledge {
         Path root = kbRoot(args);
         Path script = root.resolve("scripts").resolve(name.endsWith(".py") ? name : name + ".py");
         if (!Files.exists(script)) return Capability.ActionResult.fail(Map.of("why", "脚本不存在: " + script));
+        // 符号链接逃逸防护（V1 复检 DeepSeek）：规范化后必须仍在 scripts/ 真实目录内
+        try {
+            Path realScript = script.toRealPath();
+            Path realScripts = root.resolve("scripts").toRealPath();
+            if (!realScript.startsWith(realScripts))
+                return Capability.ActionResult.fail(Map.of("why", "脚本规范化后越出 scripts/（疑似符号链接）: " + realScript));
+        } catch (java.io.IOException e) {
+            return Capability.ActionResult.fail(Map.of("why", "路径规范化失败: " + e));
+        }
         String python = Json.strOr(args, "python", "python");
         List<String> cmd = new ArrayList<>();
         cmd.add(python);

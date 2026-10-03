@@ -14,6 +14,7 @@ public final class Json {
     private Json() {}
 
     public static Object parse(String s) {
+        if (!s.isEmpty() && s.charAt(0) == '\uFEFF') s = s.substring(1);  // BOM（V1 复检意见）
         P p = new P(s);
         p.ws();
         Object v = p.value();
@@ -85,6 +86,8 @@ public final class Json {
     private static final class P {
         final String s;
         int i;
+        int depth = 0;
+        static final int MAX_DEPTH = 64;
         P(String s) { this.s = s; }
         int n() { return s.length(); }
         void ws() { while (i < n() && Character.isWhitespace(s.charAt(i))) i++; }
@@ -106,7 +109,9 @@ public final class Json {
             };
         }
         Map<String, Object> obj() {
-            expect('{');
+            if (++depth > MAX_DEPTH) throw err("嵌套过深(>" + MAX_DEPTH + ")");
+            try {
+                expect('{');
             Map<String, Object> m = new LinkedHashMap<>();
             ws();
             if (peek() == '}') { i++; return m; }
@@ -124,9 +129,12 @@ public final class Json {
                 if (c == '}') return m;
                 if (c != ',') throw err("期待 ',' 或 '}'");
             }
+            } finally { depth--; }
         }
         List<Object> arr() {
-            expect('[');
+            if (++depth > MAX_DEPTH) throw err("嵌套过深(>" + MAX_DEPTH + ")");
+            try {
+                expect('[');
             List<Object> l = new ArrayList<>();
             ws();
             if (peek() == ']') { i++; return l; }
@@ -138,6 +146,7 @@ public final class Json {
                 if (c == ']') return l;
                 if (c != ',') throw err("期待 ',' 或 ']'");
             }
+            } finally { depth--; }
         }
         void expect(char c) { if (i >= n() || s.charAt(i) != c) throw err("期待 '" + c + "'"); i++; }
         void lit(String w) { if (!s.startsWith(w, i)) throw err("字面量"); i += w.length(); }
@@ -178,7 +187,9 @@ public final class Json {
             if (t.indexOf('.') < 0 && t.indexOf('e') < 0 && t.indexOf('E') < 0) {
                 try { return Long.parseLong(t); } catch (Exception ignore) { /* 落到 double */ }
             }
-            return Double.parseDouble(t);
+            double d = Double.parseDouble(t);
+            if (Double.isInfinite(d) || Double.isNaN(d)) throw err("数值溢出: " + t);
+            return d;
         }
     }
 
