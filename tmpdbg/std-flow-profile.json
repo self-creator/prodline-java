@@ -1,5 +1,0 @@
-﻿{
-  "project": "verify-test",
-  "flow": { "name": "drama-episode", "version": "v1" },
-  "paths": { "storyboard": "x" }
-}

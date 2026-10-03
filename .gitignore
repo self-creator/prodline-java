@@ -3,3 +3,4 @@ build.sources.txt
 runs/
 *.class
 tmpdbg2/
+tmpdbg/
