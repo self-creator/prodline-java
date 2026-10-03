@@ -171,7 +171,10 @@ g_hook(钩子)─┘
 | `tomato.chapterHook` | 章末钩子存在性（启发式软指标，requireHook=true 升级 FAIL） | 默认 PASS+数据 |
 | `tomato.dailyQuota` | 上传切片 ≤9500 字/份（Lv.0/1 每日额度保守值） | FAIL |
 
-E2E 实证（不归伞 79 章 / 210,278 含符）：三查 PASS → upload 28 份 → quota PASS → reader 合成；verify"全部通过（可交付）"。
+| `tomato.knowledge` | **专家知识库随插件走**：vendored `knowledge/tomato/`（SKILL.md＋52 份 references 七大组＋22 个诊断脚本）。校验在位并输出资源地图——写作 agent 照单读：开书前 B 组/写正文前 C 组/长篇续航 D 组/运营合规 F·G 组 | PASS（库缺失 FAIL） |
+| `tomato.tool` | 白名单调用 22 个诊断脚本（`tool` 名必须实存且纯 ASCII 标识符；toolArgs 透传），证据进台账 | 退出码非 0 FAIL |
+
+E2E 实证（不归伞 79 章 / 210,278 含符）：knowledge → 三查 PASS → upload 28 份 → quota PASS → reader 合成，工作流 DONE。
 
 ## scaffold 插件：新项目一键接入（62 号《项目目录约定》的通用实现）
 

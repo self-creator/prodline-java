@@ -49,6 +49,7 @@ public final class SelfTest {
             t16_scaffold();
             t17_storyboardGate();
             t18_tomatoNovelGates();
+            t19_tomatoKnowledge();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -427,6 +428,28 @@ public final class SelfTest {
                 wcFail && polFail && hookFail && cn && quotaFail && hookOk,
                 "wc=" + r1.status() + " pol=" + r2.status() + " hook=" + r3.status() + " cn=" + cn
                         + " quota=" + r4.status() + " hookOk=" + hookOk);
+    }
+
+    // ── T19 tomato 知识库 ───────────────────────────────────────────────────
+    private static void t19_tomatoKnowledge() throws Exception {
+        // ① 真实知识库在位（vendored knowledge/tomato，工作目录=仓库根跑自检）
+        var r1 = prodline.plugins.TomatoKnowledge.knowledge(Map.of());
+        boolean real = Capability.ActionResult.PASS.equals(r1.status())
+                && ((int) r1.data().get("references")) >= 40
+                && ((int) r1.data().get("scripts")) >= 20;
+        // ② 缺失 → FAIL
+        Path empty = Files.createTempDirectory("prodline-t19-empty");
+        var r2 = prodline.plugins.TomatoKnowledge.knowledge(java.util.Map.of("kbDir", empty.toString()));
+        boolean miss = Capability.ActionResult.FAIL.equals(r2.status());
+        // ③ tool 白名单：非法字符 / 不存在的脚本 → FAIL（不执行）
+        var r3 = prodline.plugins.TomatoKnowledge.tool(java.util.Map.of(
+                "tool", "坏 名字", "kbDir", empty.toString()));
+        var r4 = prodline.plugins.TomatoKnowledge.tool(java.util.Map.of(
+                "tool", "no_such_tool", "kbDir", empty.toString()));
+        boolean wl = Capability.ActionResult.FAIL.equals(r3.status())
+                && Capability.ActionResult.FAIL.equals(r4.status());
+        check("T19 tomato知识库: 真库在位(≥40refs/≥20脚本)/缺失FAIL/tool白名单拒",
+                real && miss && wl, "refs=" + r1.data().get("references") + " scripts=" + r1.data().get("scripts"));
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

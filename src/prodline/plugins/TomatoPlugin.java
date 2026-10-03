@@ -46,6 +46,8 @@ public final class TomatoPlugin implements Capability {
         ctx.registerAction("tomato.pollution", TomatoPlugin::pollution);
         ctx.registerAction("tomato.chapterHook", TomatoPlugin::chapterHook);
         ctx.registerAction("tomato.dailyQuota", TomatoPlugin::dailyQuota);
+        ctx.registerAction("tomato.knowledge", TomatoKnowledge::knowledge);
+        ctx.registerAction("tomato.tool", TomatoKnowledge::tool);
     }
 
     // ── 共用：章节解析（# 第X章 …；支持中文数字与阿拉伯数字） ────────────────
