@@ -53,11 +53,7 @@ public final class WorkflowEngine implements AutoCloseable {
             Map<String, Object> args = m.get("args") instanceof Map<?, ?> mm ? (Map<String, Object>) mm : Map.of();
             // @paths.xxx 引用：stage args 引用 profile.paths，避免同一份路径抄两处（一份数据只有一处）
             Map<String, Object> resolved = new LinkedHashMap<>();
-            for (var e : args.entrySet()) {
-                Object v = e.getValue();
-                if (v instanceof String s && s.startsWith("@paths.")) v = paths.get(s.substring("@paths.".length()));
-                resolved.put(e.getKey(), v);
-            }
+            for (var e : args.entrySet()) resolved.put(e.getKey(), deepResolve(e.getValue(), paths));
             List<String> waits = new ArrayList<>();
             for (Object w : Json.arrOr(m, "waits")) waits.add(String.valueOf(w));
             List<String> emits = new ArrayList<>();
@@ -67,6 +63,25 @@ public final class WorkflowEngine implements AutoCloseable {
         }
         if (out.isEmpty()) throw new IllegalArgumentException("workflow.stages 为空");
         return out;
+    }
+
+    /** @paths.xxx 深替换：递归进 List/Map（exec.run 的 cmd 是列表，元素也要替换——E2E 实测教训）。 */
+    private static Object deepResolve(Object v, Map<String, Object> paths) {
+        if (v instanceof String s && s.startsWith("@paths.")) {
+            Object r = paths.get(s.substring("@paths.".length()));
+            return r != null ? r : v;
+        }
+        if (v instanceof List<?> l) {
+            List<Object> out = new ArrayList<>();
+            for (Object x : l) out.add(deepResolve(x, paths));
+            return out;
+        }
+        if (v instanceof Map<?, ?> m) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            for (var e : m.entrySet()) out.put(String.valueOf(e.getKey()), deepResolve(e.getValue(), paths));
+            return out;
+        }
+        return v;
     }
 
     private final EventBus bus;

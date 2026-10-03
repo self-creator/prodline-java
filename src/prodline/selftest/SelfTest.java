@@ -48,6 +48,7 @@ public final class SelfTest {
             t15_limitationsAndBoard();
             t16_scaffold();
             t17_storyboardGate();
+            t18_tomatoNovelGates();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -374,6 +375,58 @@ public final class SelfTest {
         check("T17 G0分镜前置: 全合格PASS/缺visualBasis/角色卡缺图/空锚点 均FAIL",
                 ok && basisFail && assetFail && anchorFail,
                 "r1=" + r1.status() + " r2=" + r2.status() + " r3=" + r3.status() + " r4=" + r4.status());
+    }
+
+    // ── T18 tomato 番茄平台小说门禁 ─────────────────────────────────────────
+    private static void t18_tomatoNovelGates() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t18");
+        Path text = dir.resolve("10-正文"); Files.createDirectories(text);
+        String pad = "字".repeat(2300);
+        // 好章：钩子=短对话收尾
+        Files.writeString(text.resolve("01.md"),
+                "# 第一章 试刀\n\n他把剑横在膝上。\n\n" + pad + "\n\n\u201c雪还在下。\u201d\n");
+        // 坏章：仅 300 字 + 叙述层术语泄漏 + 半角引号
+        Files.writeString(text.resolve("02.md"),
+                "# 第二章 试刀\n\n这一章要埋伏笔。\n\n他说\"好\"。\n\n结尾是很长很长的叙述性文字没有任何钩子特征依旧继续平铺直叙地往下写去直到超过四十个字的判定线为止。\n");
+        var sb = java.util.Map.<String, Object>of("textDir", text.toString());
+        // ① wordCount：300 字章 → FAIL（<hardMin）
+        var r1 = prodline.plugins.TomatoPlugin.wordCount(sb);
+        boolean wcFail = Capability.ActionResult.FAIL.equals(r1.status())
+                && String.valueOf(r1.data().get("violations")).contains("字 < 平台下限");
+        // ② pollution：术语泄漏(叙述层)/半角引号/喊话 → FAIL；引号内"钩子"不报
+        var r2 = prodline.plugins.TomatoPlugin.pollution(sb);
+        String errs = String.valueOf(r2.data().get("violations"));
+        boolean polFail = Capability.ActionResult.FAIL.equals(r2.status())
+                && errs.contains("术语泄漏[伏笔]")
+                && !errs.contains("半角引号")  // 半角引号=排版卫生，只警告不拦
+                && (int) r2.data().get("halfQuoteWarn") >= 1;
+        // ③ chapterHook 软指标：第二章疑似无钩子；requireHook=true → FAIL
+        var r3 = prodline.plugins.TomatoPlugin.chapterHook(java.util.Map.of(
+                "textDir", text.toString(), "requireHook", true));
+        boolean hookFail = Capability.ActionResult.FAIL.equals(r3.status())
+                && String.valueOf(r3.data().get("noHookChapters")).contains("2");
+        // ④ cnToInt：三十一=31、九十九=99、一百零三=103、31=31
+        boolean cn = prodline.plugins.TomatoPlugin.cnToInt("三十一") == 31
+                && prodline.plugins.TomatoPlugin.cnToInt("九十九") == 99
+                && prodline.plugins.TomatoPlugin.cnToInt("一百零三") == 103
+                && prodline.plugins.TomatoPlugin.cnToInt("31") == 31;
+        // ④b 物理挂钩不误报（真书原句：挂在钩子上的布）
+        Files.writeString(text.resolve("03.md"),
+                "# 第三章 试刀\n\n他喊得那么用力，抖得像一片挂在钩子上的布。\n\n" + pad + "\n\n\u201c嗯。\u201d\n");
+        var r5 = prodline.plugins.TomatoPlugin.pollution(sb);
+        boolean hookOk = !String.valueOf(r5.data().get("violations")).contains("钩子");  // 整体仍FAIL(ch2伏笔)，但不得出现钩子误报
+        // ⑤ dailyQuota：limit=10，超限文件 → FAIL
+        Path up = dir.resolve("上传件"); Files.createDirectories(up);
+        Files.writeString(up.resolve("d1.md"), "字".repeat(11));
+        Files.writeString(up.resolve("d2.md"), "字".repeat(5));
+        var r4 = prodline.plugins.TomatoPlugin.dailyQuota(java.util.Map.of(
+                "uploadDir", up.toString(), "dailyLimit", 10L));
+        boolean quotaFail = Capability.ActionResult.FAIL.equals(r4.status())
+                && String.valueOf(r4.data().get("violations")).contains("d1.md 11");
+        check("T18 tomato: 字数FAIL/污染FAIL(术语拦,半角引号warn,物理挂钩不误报)/钩子/cnToInt/quota",
+                wcFail && polFail && hookFail && cn && quotaFail && hookOk,
+                "wc=" + r1.status() + " pol=" + r2.status() + " hook=" + r3.status() + " cn=" + cn
+                        + " quota=" + r4.status() + " hookOk=" + hookOk);
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

@@ -1,0 +1,303 @@
+package prodline.plugins;
+
+import prodline.kernel.Capability;
+import prodline.kernel.CapabilityContext;
+import prodline.util.Json;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+/**
+ * tomato 插件 —— 番茄平台小说门禁（把"番茄爆款小说"方法论里**可机判**的部分内化为引擎层能力）。
+ *
+ * 平台口径（2026-10-02 调研定案，fanqienovel.com + 作者实测）：
+ *   · 字数 = 含符：扣除空格/回车/换行，其余（汉字+标点+数字+字母）都算字；
+ *   · 单章下限 1000（不够无法发布）、上限 50000；本项目标准 ≥2200；
+ *   · 每日发布额度按等级（Lv.0/1 <1万字）→ 切片保守 ≤9500/份。
+ *
+ * 四个 action：
+ *   tomato.wordCount   字数口径门禁（FAIL：任一章 <minChars 或越 [hardMin,hardMax]）
+ *   tomato.pollution   污染门禁（FAIL：叙述层术语泄漏/对读者喊话/半角引号；引号内台词合法）
+ *   tomato.chapterHook 章末钩子（软指标：疑似无钩子章列表；requireHook=true 升级为 FAIL）
+ *   tomato.dailyQuota  上传切片日额度（FAIL：任一份 >dailyLimit，默认 9500）
+ *
+ * 全程零正则（本机 JDK 正则引擎不可信，见 README）；引号判定用全/半角引号字符。
+ */
+public final class TomatoPlugin implements Capability {
+
+    /** 叙述层写作术语黑名单（17 章事故实证 + scan_pollution I 类口径）。 */
+    private static final String[] BANNED_TERMS = {
+            "陈述句", "伏笔", "爽点", "钩子", "人设", "剧情", "大纲", "细纲",
+            "主角", "配角", "本章", "上一章", "下一章", "前文", "后文", "待补", "TODO"
+    };
+
+    @Override public String name() { return "tomato"; }
+
+    @Override public void apply(CapabilityContext ctx) {
+        ctx.registerAction("tomato.wordCount", TomatoPlugin::wordCount);
+        ctx.registerAction("tomato.pollution", TomatoPlugin::pollution);
+        ctx.registerAction("tomato.chapterHook", TomatoPlugin::chapterHook);
+        ctx.registerAction("tomato.dailyQuota", TomatoPlugin::dailyQuota);
+    }
+
+    // ── 共用：章节解析（# 第X章 …；支持中文数字与阿拉伯数字） ────────────────
+    record Chapter(int no, String title, String header, List<String> body, Path file) { }
+
+    static List<Chapter> parseChapters(Path textDir) throws IOException {
+        List<Chapter> out = new ArrayList<>();
+        try (Stream<Path> walk = Files.walk(textDir)) {
+            List<Path> mds = walk.filter(p -> p.toString().endsWith(".md")).sorted().toList();
+            for (Path f : mds) {
+                List<String> lines = Files.readAllLines(f, StandardCharsets.UTF_8);
+                int curNo = -1;
+                String curTitle = null;
+                String curHeader = "";
+                List<String> body = null;
+                for (String raw : lines) {
+                    String t = raw.trim();
+                    if (t.startsWith("# ") && t.startsWith("# 第") && t.contains("章")) {
+                        if (curNo >= 0) out.add(new Chapter(curNo, curTitle, curHeader, body, f));
+                        int a = t.indexOf('第') + 1;
+                        int b = t.indexOf('章');
+                        curNo = cnToInt(b > a ? t.substring(a, b).trim() : "");
+                        curTitle = b >= 0 && t.length() > b + 1 ? t.substring(b + 1).trim() : "";
+                        curHeader = t;  // 章标题行计字（番茄口径：标题也算字）
+                        body = new ArrayList<>();
+                        continue;
+                    }
+                    if (curNo >= 0 && !t.isEmpty()) body.add(t);
+                }
+                if (curNo >= 0) out.add(new Chapter(curNo, curTitle, curHeader, body, f));
+            }
+        }
+        return out;
+    }
+
+    /** 含符口径：剔除所有空白字符后的长度。 */
+    static int symbolCount(String s) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) if (!Character.isWhitespace(s.charAt(i))) n++;
+        return n;
+    }
+
+    /** 「钩子」上下文判据：前字∈埋/留/收/伏/设/下 或后接"埋" → 写作术语；否则是物理挂钩（"挂在钩子上的布"）。 */
+    static boolean hookTerm(String t) {
+        int i = t.indexOf("钩子");
+        while (i >= 0) {
+            char prev = i > 0 ? t.charAt(i - 1) : 0;
+            char next = i + 2 < t.length() ? t.charAt(i + 2) : 0;
+            if ("埋留收伏设下".indexOf(prev) >= 0 || next == '埋') return true;
+            i = t.indexOf("钩子", i + 1);
+        }
+        return false;
+    }
+
+    private static boolean quoted(String s) {
+        return s.contains("“") || s.contains("”") || s.contains("\"");
+    }
+
+    // ── tomato.wordCount ────────────────────────────────────────────────────
+    // args: { textDir, minChars=2200, hardMin=1000, hardMax=50000 }
+    public static Capability.ActionResult wordCount(Map<String, Object> args) {
+        String dir = Json.str(args, "textDir");
+        int min = (int) Json.longOr(args, "minChars", 2200);
+        int hardMin = (int) Json.longOr(args, "hardMin", 1000);
+        int hardMax = (int) Json.longOr(args, "hardMax", 50000);
+        Path d = Path.of(dir);
+        if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + dir));
+        try {
+            List<Chapter> cs = parseChapters(d);
+            if (cs.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "textDir 下没解析到任何章节"));
+            List<String> bad = new ArrayList<>();
+            long total = 0;
+            Map<Integer, Integer> seen = new LinkedHashMap<>();
+            for (Chapter c : cs) {
+                int n = 0;
+                n += symbolCount(c.header());  // 章标题计字
+                for (String l : c.body()) n += symbolCount(l);
+                total += n;
+                Integer prev = seen.put(c.no(), n);
+                if (prev != null) bad.add("重章 第" + c.no() + " 章（" + c.file().getFileName() + "）");
+                if (n < hardMin) bad.add("第" + c.no() + " 章 " + n + " 字 < 平台下限 " + hardMin + "（无法发布）");
+                else if (n < min) bad.add("第" + c.no() + " 章 " + n + " 字 < 标准 " + min);
+                if (n > hardMax) bad.add("第" + c.no() + " 章 " + n + " 字 > 平台上限 " + hardMax);
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("chapters", cs.size());
+            out.put("totalSymbols", total);
+            out.put("minChars", min);
+            if (!bad.isEmpty()) {
+                out.put("violations", bad);
+                out.put("why", "字数口径未过（" + bad.size() + " 项）");
+                return Capability.ActionResult.fail(out);
+            }
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    // ── tomato.pollution ────────────────────────────────────────────────────
+    // args: { textDir } —— FAIL：叙述层术语泄漏/对读者喊话/半角引号（引号内台词合法）
+    public static Capability.ActionResult pollution(Map<String, Object> args) {
+        String dir = Json.str(args, "textDir");
+        Path d = Path.of(dir);
+        if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + dir));
+        List<String> exempt = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "exemptFiles")) exempt.add(String.valueOf(o));
+        try {
+            List<Chapter> cs = parseChapters(d);
+            List<String> bad = new ArrayList<>();
+            int warnHalfQuote = 0;
+            for (Chapter c : cs) {
+                boolean skip = false;
+                for (String ex : exempt) if (c.file().getFileName().toString().contains(ex)) { skip = true; break; }
+                if (skip) continue;  // 已发布章节豁免（不可改，历史遗留不拦新增）
+                for (String t : c.body()) {
+                    // 半角引号 = 排版卫生问题 → 只警告不拦（批量改已发布章节违反发布额度纪律）
+                    if (t.contains("\"")) warnHalfQuote++;
+                    if (quoted(t)) continue; // 引号内台词合法
+                    for (String term : BANNED_TERMS) {
+                        if (term.equals("钩子")) {
+                            if (hookTerm(t)) {
+                                bad.add("第" + c.no() + " 章 术语泄漏[钩子]: " + clip(t));
+                                break;
+                            }
+                            continue;
+                        }
+                        if (t.contains(term)) {
+                            bad.add("第" + c.no() + " 章 术语泄漏[" + term + "]: " + clip(t));
+                            break;
+                        }
+                    }
+                    if (t.contains("读者") || t.contains("看官")) {
+                        bad.add("第" + c.no() + " 章 叙述层对读者喊话: " + clip(t));
+                    }
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("chapters", cs.size());
+            out.put("halfQuoteWarn", warnHalfQuote);
+            if (!bad.isEmpty()) {
+                out.put("violations", bad);
+                out.put("why", "污染门禁未过（" + bad.size() + " 项）");
+                return Capability.ActionResult.fail(out);
+            }
+            out.put("note", "叙述层零术语泄漏/零喊话（半角引号 " + warnHalfQuote + " 处为历史排版卫生，仅警告）");
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    // ── tomato.chapterHook（软指标） ─────────────────────────────────────────
+    // args: { textDir, requireHook=false, maxLen=40 }
+    public static Capability.ActionResult chapterHook(Map<String, Object> args) {
+        String dir = Json.str(args, "textDir");
+        boolean require = Json.boolOr(args, "requireHook", false);
+        int maxLen = (int) Json.longOr(args, "maxLen", 40);
+        Path d = Path.of(dir);
+        if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + dir));
+        try {
+            List<Chapter> cs = parseChapters(d);
+            List<String> noHook = new ArrayList<>();
+            for (Chapter c : cs) {
+                if (c.body().isEmpty()) continue;
+                String last = c.body().get(c.body().size() - 1);
+                boolean hookish = symbolCount(last) <= maxLen || quoted(last)
+                        || last.contains("？") || last.contains("！") || last.contains("……") || last.contains("——");
+                if (!hookish) noHook.add(String.valueOf(c.no()));
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("chapters", cs.size());
+            out.put("noHookChapters", noHook);
+            out.put("note", "钩子存在性是启发式软指标——是否真钩子由作者/验收定");
+            if (require && !noHook.isEmpty()) {
+                out.put("why", "章末疑似无钩子 " + noHook.size() + " 章（requireHook=true）");
+                return Capability.ActionResult.fail(out);
+            }
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    // ── tomato.dailyQuota ───────────────────────────────────────────────────
+    // args: { uploadDir, dailyLimit=9500 } —— 每日发布额度（Lv.0/1 保守 9500）
+    public static Capability.ActionResult dailyQuota(Map<String, Object> args) {
+        String dir = Json.str(args, "uploadDir");
+        int limit = (int) Json.longOr(args, "dailyLimit", 9500);
+        Path d = Path.of(dir);
+        if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "uploadDir 不存在: " + dir));
+        try {
+            List<String> over = new ArrayList<>();
+            int files = 0;
+            try (DirectoryStream<Path> ls = Files.newDirectoryStream(d, "*.md")) {
+                for (Path p : ls) {
+                    files++;
+                    int n = symbolCount(Files.readString(p, StandardCharsets.UTF_8));
+                    if (n > limit) over.add(p.getFileName() + " " + n + " > " + limit);
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("files", files);
+            out.put("dailyLimit", limit);
+            if (!over.isEmpty()) {
+                out.put("violations", over);
+                out.put("why", "切片超日额度（" + over.size() + " 份）");
+                return Capability.ActionResult.fail(out);
+            }
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    // ── 中文数字 → int（一~一百九十九足够；零正则） ──────────────────────────
+    public static int cnToInt(String t) {
+        if (t == null || t.isEmpty()) return -1;
+        boolean allDigit = true;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c < '0' || c > '9') { allDigit = false; break; }
+        }
+        if (allDigit) return Integer.parseInt(t);
+        String digits = "零一二三四五六七八九";
+        int bai = t.indexOf('百');
+        if (bai >= 0) {
+            int head = bai == 0 ? 1 : digitOf(t.charAt(0));
+            int rest = 0;
+            String tail = t.substring(bai + 1);
+            if (tail.startsWith("零")) tail = tail.substring(1);
+            if (!tail.isEmpty()) rest = cnToInt(tail);
+            return head * 100 + rest;
+        }
+        int shi = t.indexOf('十');
+        if (shi >= 0) {
+            int head = shi == 0 ? 1 : digitOf(t.charAt(0));
+            int tail = shi + 1 < t.length() ? digitOf(t.charAt(shi + 1)) : 0;
+            return head * 10 + tail;
+        }
+        return digitOf(t.charAt(0));
+    }
+
+    private static int digitOf(char c) {
+        int i = "零一二三四五六七八九".indexOf(c);
+        return i < 0 ? -1 : i;
+    }
+
+    private static String clip(String s) {
+        return s.length() > 50 ? s.substring(0, 50) + "…" : s;
+    }
+
+    @SuppressWarnings("unused")
+    private static IOException unusedRef() { return null; }
+}

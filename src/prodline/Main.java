@@ -11,6 +11,7 @@ import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
 import prodline.plugins.LedgerPlugin;
 import prodline.plugins.ScaffoldPlugin;
+import prodline.plugins.TomatoPlugin;
 import prodline.plugins.V41PipelinePlugin;
 import prodline.selftest.SelfTest;
 import prodline.util.Json;
@@ -74,6 +75,7 @@ public final class Main {
                 new V41PipelinePlugin(),
                 new GatesPlugin(),
                 new EditPlugin(),
+                new TomatoPlugin(),
                 new ScaffoldPlugin(),
                 new ArchivePlugin());
         var results = CapabilityLoader.install(caps, ctx);
@@ -96,7 +98,7 @@ public final class Main {
             CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
             var results = CapabilityLoader.install(List.of(
                     new LedgerPlugin(tmp), new ExecPlugin(), new V41PipelinePlugin(),
-                    new GatesPlugin(), new EditPlugin(), new ScaffoldPlugin(), new ArchivePlugin()), ctx);
+                    new GatesPlugin(), new EditPlugin(), new TomatoPlugin(), new ScaffoldPlugin(), new ArchivePlugin()), ctx);
             System.out.println("已装配能力与 action：");
             for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
             System.out.println("  actions: " + ctx.actions().keySet());
@@ -259,7 +261,7 @@ public final class Main {
     }
 
     private static String TimeStamp() {
-        return java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(Instant.now());
+        return java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(java.time.ZonedDateTime.now());
     }
 
     private static void help() {
