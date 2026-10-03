@@ -1,0 +1,50 @@
+﻿java : Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8
+所在位置 行:1 字符: 131
++ ... ing=UTF-8"; java -cp "D:\project\code\prodline-java\out;D:\project\co ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Picked up JAVA_....encoding=UTF-8:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+── prodline selftest ─────────────────
+  ✓ T1 JSON roundtrip(中文/转义/嵌套/数值)
+  ✓ T2 JSON 非法输入必须报错(3例)
+  ✓ T3 装载器: 拓扑排序/循环依赖报错/重名报错/依赖缺失报错
+  ✓ T4 装载器: 单插件失败被隔离, 依赖者连带跳过, 无关者照常
+  ✓ T5 事件总线: 发布/通配/分发线程契约(外来线程必抛)
+  ✓ T6 台账: ABSENT≠通过/意图-结果配对/孤儿/连续重复才报/合法重跑不报/lastStatuses
+  ✓ T7 引擎: 事件通知驱动(stage.s1.done 触发 s2), 顺序正确
+  ✓ T8 引擎: 非可选失败→立即FAILED+后续留痕SKIP(fail-closed)
+  ✓ T9 引擎: optional失败降级继续 + 断点续跑(--skip)
+  ✓ T10 G2音段门禁: 数量不符FAIL/旧产物FAIL/旧残留可见(warn)
+  ✓ T11 G3纯逻辑: 时长容差/归一化/台词覆盖比对
+  ✗ T12 环境哨兵: 正则 matches 正常  本机 JDK 正则引擎异常（如 ^([0-9]+)_ 匹配 12_ab 静默 false）——环境问题非代码问题；处置见 win-env-pitfalls / 换干净 JDK 对照，prodline 代码已零正则不受影响
+  ✓ T13 剪辑单: 未采用未交代FAIL/全交代PASS/重复FAIL/悬空引用FAIL
+  ✓ T14 G4引用图: 重复id/悬空角色/越镜引用/未声明场景/UNVERIFIED处置
+  ✓ T15 limitations声明+HTML看板投影
+  ✓ T16 脚手架: 目录树/守护三件套/md5一致/幂等/非法slug拒
+  ✓ T17 G0分镜前置: 全合格PASS/缺visualBasis/角色卡缺图/空锚点 均FAIL
+  ✓ T18 tomato: 字数FAIL/污染FAIL(术语拦,半角引号warn,物理挂钩不误报)/钩子/cnToInt/quota
+  ✓ T18b tomato: 叙述者口呼禁名拦我说/他人说不拦
+  ✓ T18c tomato: UAT必检(无报告FAIL/过期FAIL/放行PASS/不放行FAIL)
+  ✓ T22 gates.requires: 内容包齐PASS/缺FAIL并列出缺失项
+  ✓ T19 tomato知识库: 真库在位(≥40refs/≥20脚本)/缺失FAIL/tool白名单拒
+  ✓ T20 协议洁净: src/+profiles/ 零盘符/零具体项目名
+  ✓ T21 cnToInt 千位(230/999/203)
+  ✓ T23 标准编排资产可被发现（flows/ 非空）
+  ✓ T23 flow.lint: 标准结构自洽 PASS
+  ✓ T23 flow.lint: 缺必经阶段 FAIL(R1)
+  ✓ T23 flow.lint: action 被改写 FAIL(R3)
+  ✓ T23 flow.lint: 删依赖绕过门禁 FAIL(R4)
+  ✓ T23 flow.lint: 顺序漂移 FAIL(R5)
+  ✓ T23 flow.lint: 未注册 action FAIL(R6)
+  ✓ T23 flow.lint: 非白名单阶段 FAIL(R2)、白名单可放行
+  ✓ T23 flow.inject: 阶段数与标准一致、flow.args 参数级覆盖生效
+  ✓ T23 flow.resolve: 能扫出 @paths 绑定键，缺 FAIL / 齐 PASS
+  ✓ T24 expectGlobMin: 实到 3 ≥ 要求 2 → PASS
+  ✓ T24 expectGlobMin: 实到 3 < 要求 5 → FAIL
+  ✓ T24 expectGlobMin: 目录缺失 → FAIL（fail-closed，不猜不静默）
+  ✓ T24 expectGlobMin 缺省时向后兼容 → PASS
+  ✓ T24 子串级 @paths 绑定：K=@paths.x / 路径尾缀 / *通配 / 嵌套 list 全替换
+──────────────────────────────────────
+38 通过, 1 失败
+  ✗ T12 环境哨兵: 正则 matches 正常 —— 本机 JDK 正则引擎异常（如 ^([0-9]+)_ 匹配 12_ab 静默 false）——环境问题非代码问题；处置见 win-env-pitfalls / 换干净 JDK 对照，prodline 代码已零正则不受影响

@@ -541,10 +541,14 @@ public final class SelfTest {
 
     // ── T20 协议洁净哨兵 ────────────────────────────────────────────────────
     private static void t20_protocolClean() throws Exception {
-        // 协议（src/ + profiles/）零盘符、零具体项目名——用户 2026-10-03 立：新协议不得涉及具体项目与盘符
+        // 协议（src/ + profiles/ + 根目录 *.md + flows/）零盘符、零具体项目名——用户 2026-10-03 立：新协议不得涉及具体项目与盘符
+        //（2026-10-03 二扩：README 曾漏出项目名两处而哨兵没拦——文档层也是协议面，一并纳扫）
         List<String> hits = new ArrayList<>();
         try (Stream<Path> walk = Files.walk(Path.of("src"))) {
             walk.filter(f -> f.toString().endsWith(".java")).forEach(f -> scan(f, hits));
+        }
+        try (Stream<Path> md = Files.list(Path.of("."))) {
+            md.filter(f -> f.toString().endsWith(".md")).forEach(f -> scan(f, hits));
         }
         try (Stream<Path> ls = Files.list(Path.of("profiles"))) {
             ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> {
