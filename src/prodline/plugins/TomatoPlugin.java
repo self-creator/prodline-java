@@ -25,7 +25,7 @@ import java.util.stream.Stream;
  *
  * 四个 action：
  *   tomato.wordCount   字数口径门禁（FAIL：任一章 <minChars 或越 [hardMin,hardMax]）
- *   tomato.pollution   污染门禁（FAIL：叙述层术语泄漏/对读者喊话/半角引号；引号内台词合法）
+ *   tomato.pollution   污染门禁（FAIL：叙述层术语泄漏/对读者喊话/叙述者口呼禁名；半角引号仅警告；引号内台词对术语合法）
  *   tomato.chapterHook 章末钩子（软指标：疑似无钩子章列表；requireHook=true 升级为 FAIL）
  *   tomato.dailyQuota  上传切片日额度（FAIL：任一份 >dailyLimit，默认 9500）
  *
@@ -155,13 +155,22 @@ public final class TomatoPlugin implements Capability {
     }
 
     // ── tomato.pollution ────────────────────────────────────────────────────
-    // args: { textDir } —— FAIL：叙述层术语泄漏/对读者喊话/半角引号（引号内台词合法）
+    // args: { textDir, spokenForbidden=[...], sayMarkers=[...] }
+    //   spokenForbidden：叙述者（第一人称"我"）不得出口的名字清单（63 号复检 P0-1 实证：
+    //   台账禁呼名被口呼 ×4，术语黑名单管不到人名约束）。命中即 FAIL。
+    //   sayMarkers：口呼引语标记（默认 我说：全角引 / 我说：半角引 两种形态）。
+    //   其余 FAIL：叙述层术语泄漏/对读者喊话/半角引号（引号内台词对术语豁免）
     public static Capability.ActionResult pollution(Map<String, Object> args) {
         String dir = Json.str(args, "textDir");
         Path d = Path.of(dir);
         if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + dir));
         List<String> exempt = new ArrayList<>();
         for (Object o : Json.arrOr(args, "exemptFiles")) exempt.add(String.valueOf(o));
+        List<String> spokenBan = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "spokenForbidden")) spokenBan.add(String.valueOf(o));
+        List<String> sayMarkers = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "sayMarkers")) sayMarkers.add(String.valueOf(o));
+        if (sayMarkers.isEmpty()) { sayMarkers.add("我说：“"); sayMarkers.add("我说：\""); }
         try {
             List<Chapter> cs = parseChapters(d);
             List<String> bad = new ArrayList<>();
@@ -173,6 +182,23 @@ public final class TomatoPlugin implements Capability {
                 for (String t : c.body()) {
                     // 半角引号 = 排版卫生问题 → 只警告不拦（批量改已发布章节违反发布额度纪律）
                     if (t.contains("\"")) warnHalfQuote++;
+                    // 叙述者口呼禁名：只看叙述者自己的引语（"我说："），他人说/文书引用合法
+                    if (!spokenBan.isEmpty()) {
+                        int say = -1;
+                        for (String m : sayMarkers) {
+                            int i = t.indexOf(m);
+                            if (i >= 0 && (say < 0 || i < say)) say = i;
+                        }
+                        if (say >= 0) {
+                            String rest = t.substring(say);
+                            for (String nm : spokenBan) {
+                                if (rest.contains(nm)) {
+                                    bad.add("第" + c.no() + " 章 叙述者口呼禁名[" + nm + "]: " + clip(t));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if (quoted(t)) continue; // 引号内台词合法
                     for (String term : BANNED_TERMS) {
                         if (term.equals("钩子")) {

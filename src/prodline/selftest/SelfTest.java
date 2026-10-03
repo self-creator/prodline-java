@@ -455,6 +455,18 @@ public final class SelfTest {
                 wcFail && polFail && hookFail && cn && quotaFail && hookOk,
                 "wc=" + r1.status() + " pol=" + r2.status() + " hook=" + r3.status() + " cn=" + cn
                         + " quota=" + r4.status() + " hookOk=" + hookOk);
+        // ⑥ 叙述者口呼禁名（63 号复检 P0-1 实证）：我说："张三" → 拦；他人说 → 不拦
+        Files.writeString(text.resolve("04.md"),
+                "# 第四章 试刀\n\n" + pad + "\n\n我说：\"张三在山下。\"\n\n他说：\"张三在山下。\"\n");
+        var r6 = prodline.plugins.TomatoPlugin.pollution(java.util.Map.of(
+                "textDir", text.toString(), "spokenForbidden", java.util.List.of("张三")));
+        String spokenErrs = String.valueOf(r6.data().get("violations"));
+        int spokenHits = spokenErrs.split("叙述者口呼禁名", -1).length - 1;
+        boolean spokenFail = Capability.ActionResult.FAIL.equals(r6.status())
+                && spokenHits == 1;  // 只拦"我说："那行，"他说："合法
+        Files.delete(text.resolve("04.md"));
+        check("T18b tomato: 叙述者口呼禁名拦我说/他人说不拦",
+                spokenFail, "spoken=" + r6.status() + " hits=" + spokenHits);
     }
 
     // ── T19 tomato 知识库 ───────────────────────────────────────────────────
