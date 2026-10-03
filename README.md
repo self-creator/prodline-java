@@ -44,7 +44,7 @@ prodline-java/
 你说一句创意（例："写个守灯人题材的男频漫剧"），agent 会：
 
 ```bash
-prodline init --projectRoot "D:/project/<新项目>" --slug <ascii名>
+prodline init --projectRoot "<父目录>/<新项目>" --slug <ascii名>
 ```
 
 → 自动生成**标准目录**（编剧/分镜/角色卡/场景库/配音/成片…）＋守护三件套。
@@ -174,12 +174,12 @@ g_hook(钩子)─┘
 | `tomato.knowledge` | **专家知识库随插件走**：vendored `knowledge/tomato/`（SKILL.md＋52 份 references 七大组＋22 个诊断脚本）。校验在位并输出资源地图——写作 agent 照单读：开书前 B 组/写正文前 C 组/长篇续航 D 组/运营合规 F·G 组 | PASS（库缺失 FAIL） |
 | `tomato.tool` | 白名单调用 22 个诊断脚本（`tool` 名必须实存且纯 ASCII 标识符；toolArgs 透传），证据进台账 | 退出码非 0 FAIL |
 
-E2E 实证（不归伞 79 章 / 210,278 含符）：knowledge → 三查 PASS → upload 28 份 → quota PASS → reader 合成，工作流 DONE。
+E2E 实证（实测样本 79 章 / 210,278 含符）：knowledge → 三查 PASS → upload 28 份 → quota PASS → reader 合成，工作流 DONE。
 
 ## scaffold 插件：新项目一键接入（62 号《项目目录约定》的通用实现）
 
 ```bash
-prodline init --projectRoot "D:/project/<新项目>" --slug <ascii名>
+prodline init --projectRoot "<父目录>/<新项目>" --slug <ascii名>
 ```
 
 一条命令生成：**标准验收目录树**（编剧/分镜/角色卡/角色库/场景库/道具定稿/配音/成片/封面/上传件/阅读件/90-归档-废弃 ＋ 产线运行态）＋ **守护三件套**（项目 `_restart_service.py`、`_project_data/boot.json`、仓库内 `<slug>_boot.py` ASCII 启动器＋项目内字节级副本）。幂等可重跑；slug 必须纯 ASCII（本机 GBK 坑）。之后用户双击生成的 `install_task_<slug>.cmd` 装巡检任务。

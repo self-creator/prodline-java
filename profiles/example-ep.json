@@ -1,25 +1,26 @@
 {
+ "_note": "占位 profile：<安装根>/<项目根>/... 使用时替换为真实路径（doctor 会检）",
   "_note": "通用示例 profile（占位路径）。真实项目 profile 放项目侧 产线/_project_data/，不进能力仓库。",
   "project": "example",
   "runTag": "demo_",
-  "runsDir": "D:/path/to/prodline/runs",
+  "runsDir": "<安装根>/prodline/runs",
   "timeoutSec": 14400,
   "paths": {
-    "python": "D:/path/to/ComfyUI/venv/Scripts/python.exe",
-    "comfyuiDir": "D:/path/to/ComfyUI",
-    "v41Script": "D:/path/to/ComfyUI/v41_drama.py",
+    "python": "<安装根>/ComfyUI/venv/Scripts/python.exe",
+    "comfyuiDir": "<安装根>/ComfyUI",
+    "v41Script": "<安装根>/ComfyUI/v41_drama.py",
     "comfyuiUrl": "http://127.0.0.1:8188",
-    "ffmpeg": "D:/path/to/ffmpeg.exe",
-    "storyboard": "D:/path/to/project/分镜/storyboard-ep1.json",
-    "shotsDir": "D:/path/to/ComfyUI/output/v41drama_sr",
-    "audioDir": "D:/path/to/ComfyUI/output/v41_drama/audio",
-    "mixedAudio": "D:/path/to/ComfyUI/output/v41_drama/xxx_narration_full.wav",
-    "expectedFinal": "D:/path/to/final/xxx_ep1.mp4",
-    "charRefsDir": "D:/path/to/project/角色图库/doubao",
-    "charCardDir": "D:/path/to/project/角色卡",
-    "sceneLibDir": "D:/path/to/project/场景库",
-    "finalOutDir": "D:/path/to/project/成片/EP1",
-    "audioOutDir": "D:/path/to/project/配音/EP1"
+    "ffmpeg": "<安装根>/ffmpeg.exe",
+    "storyboard": "<安装根>/project/分镜/storyboard-ep1.json",
+    "shotsDir": "<安装根>/ComfyUI/output/v41drama_sr",
+    "audioDir": "<安装根>/ComfyUI/output/v41_drama/audio",
+    "mixedAudio": "<安装根>/ComfyUI/output/v41_drama/xxx_narration_full.wav",
+    "expectedFinal": "<安装根>/final/xxx_ep1.mp4",
+    "charRefsDir": "<安装根>/project/角色图库/doubao",
+    "charCardDir": "<安装根>/project/角色卡",
+    "sceneLibDir": "<安装根>/project/场景库",
+    "finalOutDir": "<安装根>/project/成片/EP1",
+    "audioOutDir": "<安装根>/project/配音/EP1"
   },
   "video": {
     "fps": 16,
@@ -69,7 +70,7 @@
         "action": "gates.referenceGraph",
         "args": {
           "storyboard": "@paths.storyboard",
-          "edl": "D:/project/novel/不归伞-男频版/产线/_project_data/剪辑单-ep1.json"
+          "edl": "<项目根>/产线/_project_data/剪辑单-ep1.json"
         },
         "waits": [
           "stage.g1.done"
@@ -110,7 +111,7 @@
         "id": "final",
         "action": "edit.assemble",
         "args": {
-          "edl": "D:/path/to/project/产线/_project_data/剪辑单-ep1.json",
+          "edl": "<安装根>/project/产线/_project_data/剪辑单-ep1.json",
           "clipsDir": "@paths.shotsDir",
           "clipPrefix": "sr",
           "clipSuffix": ".mp4",

@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +51,7 @@ public final class SelfTest {
             t17_storyboardGate();
             t18_tomatoNovelGates();
             t19_tomatoKnowledge();
+            t20_protocolClean();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -242,38 +244,38 @@ public final class SelfTest {
         // 坏分镜表：重复 id + 悬空角色 + 剪辑单引用越镜 + src 引用未声明场景
         Path bad = dir.resolve("bad.json");
         Files.writeString(bad, """
-            {"chars":{"jiangzhu":"锚点"},"scenes":["EP001-SC001"],
+            {"chars":{"char_a":"锚点"},"scenes":["SC-001"],
              "shots":[
-               {"id":1,"dialogue":[{"who":"jiangzhu","text":"斩因。"}]},
+               {"id":1,"dialogue":[{"who":"char_a","text":"斩因。"}]},
                {"id":1,"dialogue":[{"who":"ghost","text":"谁？"}]},
                {"id":2}
              ]}
             """);
         Path edl = dir.resolve("edl.json");
-        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"},{\"shot\":9,\"src\":\"EP001-SC999\"}]}");
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"SC-001\"},{\"shot\":9,\"src\":\"SC-999\"}]}");
         var r1 = prodline.plugins.ReferenceGraph.check(Map.of(
                 "storyboard", bad.toString(), "edl", edl.toString()));
         String errs = String.valueOf(r1.data().get("errors"));
         boolean badOk = Capability.ActionResult.FAIL.equals(r1.status())
                 && errs.contains("id 重复") && errs.contains("未声明角色: ghost")
-                && errs.contains("不存在的镜头: shot 9") && errs.contains("未声明的场景: EP001-SC999");
+                && errs.contains("不存在的镜头: shot 9") && errs.contains("未声明的场景: SC-999");
         // 好分镜表：全对
         Path good = dir.resolve("good.json");
         Files.writeString(good, """
-            {"chars":{"jiangzhu":"锚点"},"scenes":["EP001-SC001"],
-             "shots":[{"id":1,"dialogue":[{"who":"jiangzhu","text":"斩因。"}]}]}
+            {"chars":{"char_a":"锚点"},"scenes":["SC-001"],
+             "shots":[{"id":1,"dialogue":[{"who":"char_a","text":"斩因。"}]}]}
             """);
         var r2 = prodline.plugins.ReferenceGraph.check(Map.of(
                 "storyboard", good.toString(), "edl", edl.toString()));
         boolean goodBad = Capability.ActionResult.FAIL.equals(r2.status()); // shot9 仍越界
-        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"}]}");
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"SC-001\"}]}");
         var r3 = prodline.plugins.ReferenceGraph.check(Map.of(
                 "storyboard", good.toString(), "edl", edl.toString()));
         boolean goodOk = Capability.ActionResult.PASS.equals(r3.status());
         // UNVERIFIED：分镜表无 scenes + requireRefs=true → FAIL
         Path noscenes = dir.resolve("noscenes.json");
         Files.writeString(noscenes, "{\"chars\":{},\"shots\":[{\"id\":1}]}");
-        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"EP001-SC001\"}]}");
+        Files.writeString(edl, "{\"clips\":[{\"shot\":1,\"src\":\"SC-001\"}]}");
         var r4 = prodline.plugins.ReferenceGraph.check(Map.of(
                 "storyboard", noscenes.toString(), "edl", edl.toString(), "requireRefs", true));
         boolean unv = Capability.ActionResult.FAIL.equals(r4.status())
@@ -343,11 +345,11 @@ public final class SelfTest {
         Path dir = Files.createTempDirectory("prodline-t17");
         Path cards = dir.resolve("角色卡"); Path scenes = dir.resolve("场景库");
         Files.createDirectories(cards); Files.createDirectories(scenes);
-        Files.writeString(cards.resolve("江逐.png"), "x");
-        Files.writeString(scenes.resolve("EP001-SC001_旧木高台.png"), "x");
+        Files.writeString(cards.resolve("测试角色甲.png"), "x");
+        Files.writeString(scenes.resolve("SC-001_旧木高台.png"), "x");
         Path sb = dir.resolve("sb.json");
         // ① 全合格（visualBasis 齐备）
-        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\"},\"scenes\":[\"EP001-SC001\"],"
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\"},\"scenes\":[\"SC-001\"],"
             + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96,\"visualBasis\":\"剧本SC001\"}]}");
         var r1 = prodline.plugins.StoryboardGate.check(Map.of(
                 "storyboard", sb.toString(), "charsDir", cards.toString(),
@@ -355,21 +357,21 @@ public final class SelfTest {
         boolean ok = Capability.ActionResult.PASS.equals(r1.status())
                 && !String.valueOf(r1.data().get("storyboardStamp")).equals("unreadable");
         // ② 缺 visualBasis → FAIL（协议 v2 强制）
-        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\"},\"scenes\":[\"EP001-SC001\"],"
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\"},\"scenes\":[\"SC-001\"],"
             + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96}]}");
         var r2 = prodline.plugins.StoryboardGate.check(Map.of(
                 "storyboard", sb.toString(), "requireVisualBasis", true));
         boolean basisFail = Capability.ActionResult.FAIL.equals(r2.status())
                 && String.valueOf(r2.data().get("errors")).contains("visualBasis");
         // ③ 角色卡缺图 → FAIL（素材不齐不进 gen）
-        Files.writeString(sb, "{\"chars\":{\"江逐\":\"灰袍木簪\",\"柳三娘\":\"青布衣\"},\"scenes\":[\"EP001-SC001\"],"
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\",\"测试角色乙\":\"青布衣\"},\"scenes\":[\"SC-001\"],"
             + "\"shots\":[{\"id\":1,\"visual\":\"雨夜高台\",\"frames\":96,\"visualBasis\":\"x\"}]}");
         var r3 = prodline.plugins.StoryboardGate.check(Map.of(
                 "storyboard", sb.toString(), "charsDir", cards.toString(), "requireVisualBasis", true));
         boolean assetFail = Capability.ActionResult.FAIL.equals(r3.status())
-                && String.valueOf(r3.data().get("errors")).contains("角色卡缺图: 柳三娘");
+                && String.valueOf(r3.data().get("errors")).contains("角色卡缺图: 测试角色乙");
         // ④ 锚点为空 → FAIL（旧脸根因）
-        Files.writeString(sb, "{\"chars\":{\"江逐\":\"\"},\"shots\":[{\"id\":1,\"visual\":\"雨夜\",\"frames\":96,\"visualBasis\":\"x\"}]}");
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"\"},\"shots\":[{\"id\":1,\"visual\":\"雨夜\",\"frames\":96,\"visualBasis\":\"x\"}]}");
         var r4 = prodline.plugins.StoryboardGate.check(Map.of("storyboard", sb.toString()));
         boolean anchorFail = Capability.ActionResult.FAIL.equals(r4.status())
                 && String.valueOf(r4.data().get("errors")).contains("角色锚点为空");
@@ -450,6 +452,39 @@ public final class SelfTest {
                 && Capability.ActionResult.FAIL.equals(r4.status());
         check("T19 tomato知识库: 真库在位(≥40refs/≥20脚本)/缺失FAIL/tool白名单拒",
                 real && miss && wl, "refs=" + r1.data().get("references") + " scripts=" + r1.data().get("scripts"));
+    }
+
+    // ── T20 协议洁净哨兵 ────────────────────────────────────────────────────
+    private static void t20_protocolClean() throws Exception {
+        // 协议（src/ + profiles/）零盘符、零具体项目名——用户 2026-10-03 立：新协议不得涉及具体项目与盘符
+        List<String> hits = new ArrayList<>();
+        try (Stream<Path> walk = Files.walk(Path.of("src"))) {
+            walk.filter(f -> f.toString().endsWith(".java")).forEach(f -> scan(f, hits));
+        }
+        try (Stream<Path> ls = Files.list(Path.of("profiles"))) {
+            ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> scan(f, hits));
+        }
+        check("T20 协议洁净: src/+profiles/ 零盘符/零具体项目名", hits.isEmpty(),
+                hits.size() > 0 ? hits.get(0) + (hits.size() > 1 ? " 等" + hits.size() + "处" : "") : null);
+    }
+
+    private static void scan(Path f, List<String> hits) {
+        try {
+            String s = Files.readString(f);
+            String name = f.getFileName().toString();
+            for (int i = 1; i < s.length() - 1; i++) {
+                char c = s.charAt(i);
+                if (c == ':' && (s.charAt(i + 1) == '/' || s.charAt(i + 1) == '\\')
+                        && Character.isLetter(s.charAt(i - 1))
+                        && !(s.charAt(i + 1) == '/' && i + 2 < s.length() && s.charAt(i + 2) == '/')) {
+                    hits.add(name + " 盘符@" + i);
+                    return;
+                }
+            }
+            for (String bad : new String[]{"不归伞", "songnv", "douyin", "年兽", "外星人"}) {
+                if (s.contains(bad)) { hits.add(name + " 项目名[" + bad + "]"); return; }
+            }
+        } catch (Exception ignore) { }
     }
 
     // ── T7/T8/T9 工作流引擎 ─────────────────────────────────────────────────

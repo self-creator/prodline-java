@@ -195,10 +195,9 @@ public final class Main {
         String slug = argValue(a, "--slug");
         String repo = argValue(a, "--repo");
         if (root == null || slug == null) {
-            System.err.println("用法: init --projectRoot <项目根> --slug <ascii名> [--repo D:/project/code/h3-service-boot]");
+            System.err.println("用法: init --projectRoot <项目根> --slug <ascii名> --repo <守护启动器仓库目录>");
             return 2;
         }
-        if (repo == null) repo = "D:/project/code/h3-service-boot";
         var r1 = prodline.plugins.ScaffoldPlugin.dirs(Map.of("projectRoot", root));
         System.out.println("── 目录树: " + r1.status());
         var r2 = prodline.plugins.ScaffoldPlugin.keeper(Map.of("projectRoot", root, "repo", repo, "slug", slug));
@@ -274,7 +273,7 @@ public final class Main {
                   prodline doctor --profile <p.json>              项目配置体检
                   prodline run --profile <p.json> [--fromStage id|--skip a,b]
                                                                   跑一次工作流（会触发真实生产）
-                  prodline init --projectRoot <根> --slug <ascii名> [--repo <h3-service-boot>]
+                  prodline init --projectRoot <根> --slug <ascii名> --repo <守护启动器仓库>
                                                                   新项目一键接入（目录树+守护三件套）
                   prodline board --profile <p.json> --runDir <runs/<runId>>
                                                                   生成静态 HTML 看板（台账投影）
