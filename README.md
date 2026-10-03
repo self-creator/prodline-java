@@ -30,10 +30,55 @@ prodline-java/
 │   ├── Main.java               CLI: list / selftest / doctor / run / verify
 │   ├── kernel/                 装载器 / 事件总线 / 上下文 / 插件接口
 │   ├── workflow/               工作流引擎 / 台账
-│   ├── plugins/                能力插件（ledger/exec/v41/gates/archive）
+│   ├── plugins/                能力插件（ledger/exec/v41/gates/edit/tomato/scaffold/archive）
 │   ├── selftest/SelfTest.java  11 项自检（零 GPU/零网络/零子进程）
 │   └── util/                   Json(手写) / Proc(ffmpeg 实测/MD5)
 ```
+
+## 🚀 新手指南：从一个创意到成片，你要做的其实很少
+
+> 原则：**你只做三件事——拍板、投喂、验收**。其余全部由 agent ＋ 产线自动完成，每一关都有证据留痕。
+
+### 第 0 步 · 开项目（一次性，1 分钟）
+
+你说一句创意（例："写个守灯人题材的男频漫剧"），agent 会：
+
+```bash
+prodline init --projectRoot "D:/project/<新项目>" --slug <ascii名>
+```
+
+→ 自动生成**标准目录**（编剧/分镜/角色卡/场景库/配音/成片…）＋守护三件套。
+→ **你只做一件事**：双击生成的 `install_task_<slug>.cmd`（装 10 分钟巡检，服务死了自动拉起）。
+
+### 流程 A · 写小说（你出创意，门禁保质量）
+
+| 谁 | 做什么 |
+|---|---|
+| **你** | 拍板题材/书名/大纲方向；验收成稿 |
+| agent | 调研选题 → 立细纲与台账 → 逐章写正文 → 每写完跑一次 `prodline run --profile 产线/_project_data/prodline-novel.json` |
+| 产线 | **tomato 四门禁自动把关**：字数（番茄含符口径）/污染（术语泄漏·对读者喊话）/章末钩子/切片日额度 → 全绿才生成 `上传件/`（按日切片）与 `阅读件/`（全本） |
+| 你拿到的 | `上传件/*.md` 直接传平台；`阅读件/` 供审查；红灯=agent 修完重跑，坏章节进不了切片 |
+
+### 流程 B · 漫剧出片（你投喂图，门禁保成片）
+
+| 谁 | 做什么 |
+|---|---|
+| **你** | 在豆包/即梦按提示词清单出**定妆照与场景图**，丢进 `角色图库/`；验收成片 |
+| agent | 验收归档（终选进 `角色卡/`、`场景库/`，带字道具出无字底图本地刻）→ 写 `分镜/storyboard-ep1.json` ＋ `剪辑单.json` ＋ profile |
+| 产线 | `prodline run` 一键：**G0 分镜前置门禁**（锚点/素材齐备，不烧卡先拦）→ 逐镜生成 → G1 时长对账 → G4 引用图 → 混音 → G2 音段核验 → 按剪辑单拼接 → **G3 成片硬门禁**（音画差≤0.5s/分辨率/素材版本戳）→ 成片自动落 `成片/EP1/`、混音落 `配音/EP1/` |
+| 你拿到的 | 成片 mp4 ＋ HTML 看板 ＋ verify 报告（含"本次没证明什么"）；任一门禁红 = 不出片，agent 修完重跑（断点续跑，不重出全片） |
+
+### 常用命令（就这五条）
+
+```bash
+prodline init   --projectRoot <根> --slug <名>   # 新项目一键接入
+prodline run    --profile <p.json>               # 跑一次工作流（会触发真实生产）
+prodline verify --profile <p.json> --runDir <…>  # 交付总闸（含"本次没证明什么"）
+prodline board  --profile <p.json> --runDir <…>  # 生成 HTML 看板
+prodline list / selftest / doctor                # 看能力 / 自检 / 体检配置
+```
+
+> 换平台（番茄→其他平台 / 即梦→其他视频源）：**复制一份 profile 换门禁 action 与路径即可，引擎不动**。细则见文末 61/62 号文档链接。
 
 ## 三分钟上手
 
