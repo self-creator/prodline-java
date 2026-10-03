@@ -9,6 +9,7 @@ import prodline.plugins.ArchivePlugin;
 import prodline.plugins.EditPlugin;
 import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
+import prodline.plugins.H3NativePlugin;
 import prodline.plugins.LedgerPlugin;
 import prodline.plugins.ScaffoldPlugin;
 import prodline.plugins.StandardFlowPlugin;
@@ -85,6 +86,7 @@ public final class Main {
                 new GatesPlugin(),
                 new EditPlugin(),
                 new TomatoPlugin(),
+                new H3NativePlugin(),
                 new ScaffoldPlugin(),
                 new StandardFlowPlugin(),
                 new ArchivePlugin());

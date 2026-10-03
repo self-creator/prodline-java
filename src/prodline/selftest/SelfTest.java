@@ -9,6 +9,7 @@ import prodline.util.Json;
 import prodline.workflow.Ledger;
 import prodline.workflow.WorkflowEngine;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -56,6 +57,7 @@ public final class SelfTest {
             t21_resumeRebuild();
             t23_standardFlowGuard();
             t24_execExpectGlobMin();
+            t25_h3nativeGenerate();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -854,6 +856,66 @@ public final class SelfTest {
         }
         check("T24 键名后非法字符显式报错（不静默截断造坏串）",
                 trunc.contains("非法字符") && trunc.contains("-"), trunc.isEmpty() ? "（没有抛错！）" : trunc);
+    }
+
+    // ── T25 h3native.generate（mock ComfyUI：JDK 内置 HttpServer，零外部依赖）──
+    @SuppressWarnings("unchecked")
+    private static void t25_h3nativeGenerate() throws Exception {
+        com.sun.net.httpserver.HttpServer srv =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger submit = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger poll = new java.util.concurrent.atomic.AtomicInteger();
+        final String[] lastBody = {""};
+        srv.createContext("/prompt", ex -> {
+            lastBody[0] = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            boolean fail = lastBody[0].contains("FAILME");
+            submit.incrementAndGet();
+            byte[] resp = (fail ? "{\"error\":\"boom\"}" : "{\"prompt_id\":\"pid-t25\"}").getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(fail ? 500 : 200, resp.length);
+            ex.getResponseBody().write(resp);
+            ex.close();
+        });
+        srv.createContext("/history/pid-t25", ex -> {
+            int c = poll.incrementAndGet();
+            String h = (c == 1)
+                ? "{\"pid-t25\":{\"status\":{\"completed\":false,\"status_str\":\"running\"},\"outputs\":{}}}"
+                : "{\"pid-t25\":{\"status\":{\"completed\":true,\"status_str\":\"success\"},\"outputs\":{\"17\":{\"images\":[{\"filename\":\"out.mp4\",\"subfolder\":\"\"}]}}}}";
+            byte[] resp = h.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, resp.length);
+            ex.getResponseBody().write(resp);
+            ex.close();
+        });
+        srv.start();
+
+        Path dir = Files.createTempDirectory("prodline-t25");
+        var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
+        new prodline.plugins.H3NativePlugin().apply(ctx);
+        Capability.Action run = ctx.actions().get("h3native.generate");
+        if (run == null) { srv.stop(0); check("T25 h3native.generate 注册可用", false, "未注册"); return; }
+
+        // ① 成功路径：$SEED/$PREFIX 替换 + 提交 + 两次轮询完成 + 收产物
+        Path tplA = dir.resolve("tpl_a.json");
+        Files.writeString(tplA, "{\"1\":{\"class_type\":\"X\",\"inputs\":{\"seed\": $SEED, \"prefix\": \"$PREFIX\"}}}");
+        var ok = run.run(Map.of(
+                "comfyUrl", "http://127.0.0.1:" + srv.getAddress().getPort(),
+                "templatePath", tplA.toString(), "pollSec", 1, "timeoutSec", 60,
+                "vars", Map.of("SEED", 123, "PREFIX", "abc")));
+        boolean passOk = Capability.ActionResult.PASS.equals(ok.status())
+                && String.valueOf(ok.data().get("files")).contains("out.mp4")
+                && lastBody[0].contains("123") && lastBody[0].contains("abc");
+
+        // ② 失败路径：/prompt 500 → FAIL（fail-closed）
+        Path tplB = dir.resolve("tpl_b.json");
+        Files.writeString(tplB, "{\"1\":{\"class_type\":\"X\",\"inputs\":{\"seed\": \"$SEED\"}}}");
+        var bad = run.run(Map.of(
+                "comfyUrl", "http://127.0.0.1:" + srv.getAddress().getPort(),
+                "templatePath", tplB.toString(), "pollSec", 1, "timeoutSec", 60,
+                "vars", Map.of("SEED", "FAILME")));
+        boolean failOk = Capability.ActionResult.FAIL.equals(bad.status());
+
+        srv.stop(0);
+        check("T25 h3native: 变量替换+提交+轮询收产物 PASS / 500→FAIL",
+                passOk && failOk, "pass=" + passOk + " fail=" + failOk + " okData=" + ok.data());
     }
 
     // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────

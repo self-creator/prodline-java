@@ -1,0 +1,47 @@
+{
+  "_note": "H3 原生 ComfyUI 线（63 号报告 P1，2026-10-03 首轮基准已验证：992s/124f@1344x768）。占位 profile：路径使用 <安装根>/<项目根> 占位符，使用时替换为真实路径。",
+  "paths": {
+    "<项目根>": "<安装根>/<项目根>",
+    "templatePath": "<项目根>/产线/_project_data/h3native_template.json",
+    "refImage": "<项目根>/角色卡/<角色>/参考图/01-正面特写.png"
+  },
+  "workflow": {
+    "stages": [
+      {
+        "id": "creative",
+        "action": "gates.requires",
+        "args": {
+          "requires": [
+            "@paths.templatePath",
+            "@paths.refImage"
+          ]
+        },
+        "_note": "创意内容包检查：H3 原生 API 模板 + 参考图必须就位（fail-closed）",
+        "waits": []
+      },
+      {
+        "id": "gen_h3native",
+        "action": "h3native.generate",
+        "args": {
+          "comfyUrl": "http://127.0.0.1:8188",
+          "templatePath": "@paths.templatePath",
+          "timeoutSec": 3600,
+          "pollSec": 20,
+          "vars": {
+            "PROMPT": "<本项目分镜 prompt（含画风前缀与角色卡整段复述）>",
+            "SEED": 20261003,
+            "REF_IMAGE": "<workspace 内参考图路径>",
+            "WIDTH": 1344,
+            "HEIGHT": 768,
+            "LENGTH": 124,
+            "PREFIX": "h3native/<镜号>"
+          }
+        },
+        "_note": "模板占位符 $PROMPT/$SEED/$REF_IMAGE/$WIDTH/$HEIGHT/$LENGTH/$PREFIX 由 vars 替换；ComfyUI 启动必须带 --lowvram --disable-mmap；SageAttention 在 12GB lowvram 下反慢，勿开",
+        "waits": [
+          "stage.creative.done"
+        ]
+      }
+    ]
+  }
+}

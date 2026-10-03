@@ -214,6 +214,20 @@ g_hook(钩子)─┘
 
 E2E 实证（实测样本 79 章 / 210,278 含符）：knowledge → 三查 PASS → upload 28 份 → quota PASS → reader 合成，工作流 DONE。
 
+## h3native 插件：H3 原生 ComfyUI 线（2026-10-03 基准验证后接入）
+
+```bash
+# 项目侧模板（API 字典式 JSON，含 $PROMPT/$SEED/$REF_IMAGE/$WIDTH/$HEIGHT/$LENGTH/$PREFIX 占位）
+#   参考：不归伞项目 产线/_project_data/h3native_template.json；示例 profile：profiles/example-h3native.json
+```
+
+| action | 干什么 | 失败语义 |
+|---|---|---|
+| `h3native.generate` | 读项目侧 API 工作流模板（$TOKEN 变量替换）→ POST ComfyUI `/prompt` → 轮询 `/history/{id}` 至完成 → 收产物文件清单。args：`comfyUrl` / `templatePath` / `vars{}` / `timeoutSec`（默认 3600）/ `pollSec`（默认 20） | 模板缺失/HTTP 非 200/执行 error/超时 → FAIL（fail-closed） |
+
+背景与基准（详见不归伞项目 63 号报告）：本机 ONNX 分片流式管线 11.1 分钟/秒视频；H3 原生 ComfyUI（int8_convrot + Turbo LoRA + EasyCache + `--lowvram --disable-mmap`）实测 992s/124f@1344×768（10 步）——单段 3×，4 步阶梯 5–6×。
+**坑位备忘**：ComfyUI 启动必须带 `--lowvram --disable-mmap`；SageAttention 在 12GB lowvram 下反慢 2.5–3×（勿开）；EasyCache 为 ComfyUI ≥0.3x 内核自带；API 格式=字典式 `{id:{class_type,inputs}}`；VHS_VideoCombine 出片（SaveVideo 的 format 是 DynamicCombo 需显式值）。
+
 ## scaffold 插件：新项目一键接入（62 号《项目目录约定》的通用实现）
 
 ```bash
