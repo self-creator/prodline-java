@@ -11,12 +11,14 @@ import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
 import prodline.plugins.LedgerPlugin;
 import prodline.plugins.ScaffoldPlugin;
+import prodline.plugins.StandardFlowPlugin;
 import prodline.plugins.TomatoPlugin;
 import prodline.plugins.V41PipelinePlugin;
 import prodline.selftest.SelfTest;
 import prodline.util.Json;
 import prodline.util.Proc;
 import prodline.workflow.Ledger;
+import prodline.workflow.StandardFlows;
 import prodline.workflow.WorkflowEngine;
 
 import java.nio.charset.StandardCharsets;
@@ -24,8 +26,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** CLI 入口：list / doctor / run / verify / selftest。 */
@@ -52,6 +56,7 @@ public final class Main {
             case "verify" -> verifyCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "board" -> boardCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "init" -> initCmd(a);
+            case "flows" -> { printAvailableFlows("  "); yield 0; }
             default -> { help(); yield 0; }
         };
     }
@@ -66,10 +71,14 @@ public final class Main {
         return false;
     }
 
-    /** 装配：内核(cordis4j) + 能力插件清单。清单失败 = 整体不开工（fail-closed）。 */
-    static CapabilityContext boot(Map<String, Object> profile, EventBus bus, Ledger ledger, Path runDir) {
-        CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, profile, runDir);
-        List<Capability> caps = List.of(
+    /**
+     * 能力插件清单——**唯一真相源**。boot 与 list 必须都走这里。
+     * <p>2026-10-03 教训：清单原先在两处各写一遍，新插件只加进其中一处 →
+     * <code>list</code> 显示已装配、<code>run</code> 却装不到（action 不存在却不报错）。
+     * 与「标准编排只有一份资产」同理：同一份数据只有一处。
+     */
+    static List<Capability> capabilities(Ledger ledger) {
+        return List.of(
                 new LedgerPlugin(ledger),
                 new ExecPlugin(),
                 new V41PipelinePlugin(),
@@ -77,8 +86,14 @@ public final class Main {
                 new EditPlugin(),
                 new TomatoPlugin(),
                 new ScaffoldPlugin(),
+                new StandardFlowPlugin(),
                 new ArchivePlugin());
-        var results = CapabilityLoader.install(caps, ctx);
+    }
+
+    /** 装配：内核(cordis4j) + 能力插件清单。清单失败 = 整体不开工（fail-closed）。 */
+    static CapabilityContext boot(Map<String, Object> profile, EventBus bus, Ledger ledger, Path runDir) {
+        CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, profile, runDir);
+        var results = CapabilityLoader.install(capabilities(ledger), ctx);
         boolean bad = false;
         System.out.println("── 能力装配 ──────────────────────────");
         for (var r : results) {
@@ -96,9 +111,7 @@ public final class Main {
             Map<String, Object> emptyProfile = Map.of();
             Ledger tmp = new Ledger(Path.of(System.getProperty("java.io.tmpdir"), "prodline-list-ledger.jsonl"));
             CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
-            var results = CapabilityLoader.install(List.of(
-                    new LedgerPlugin(tmp), new ExecPlugin(), new V41PipelinePlugin(),
-                    new GatesPlugin(), new EditPlugin(), new TomatoPlugin(), new ScaffoldPlugin(), new ArchivePlugin()), ctx);
+            var results = CapabilityLoader.install(capabilities(tmp), ctx);
             System.out.println("已装配能力与 action：");
             for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
             System.out.println("  actions: " + ctx.actions().keySet());
@@ -138,6 +151,82 @@ public final class Main {
         return bad == 0 ? 0 : 1;
     }
 
+    /** 列出可用标准编排（守门拒绝时给人看的出路）。 */
+    private static void printAvailableFlows(String indent) {
+        for (var t : StandardFlows.all(StandardFlows.dir()))
+            System.err.println(indent + t.name() + "/" + t.version() + "  " + t.title());
+    }
+
+    /**
+     * 编排守门：结构属于系统资产。返回 false = 拒绝开工。
+     * <p>注：此处校验 R1–R5（结构层）；R6「action 是否注册」需引擎上下文，由工作流内的
+     * <code>flow.lint</code> 阶段在运行时补验。
+     */
+    @SuppressWarnings("unchecked")
+    private static boolean guardFlow(Map<String, Object> profile, String[] a) {
+        Map<String, Object> flowDecl = Json.obj(profile, "flow");
+        Map<String, Object> wfDecl = profile.get("workflow") instanceof Map<?, ?> w0
+                ? (Map<String, Object>) w0 : Map.of();
+        boolean hasAdhoc = !Json.arrOr(wfDecl, "stages").isEmpty();
+        boolean allowAdhoc = hasFlag(a, "--allow-adhoc");
+
+        if (flowDecl.isEmpty()) {
+            if (allowAdhoc) {
+            System.out.println("[GUARD] ACCEPT mode=adhoc warning=未经标准流校验");
+            System.out.println("[编排守门] ⚠ --allow-adhoc：本次用项目自带编排，未经标准流校验（已在台账记入限制）");
+            return true;
+        }
+        System.err.println("[GUARD] REJECT reason=no-flow-declared hint=在 profile 声明 flow 或显式 --allow-adhoc");
+        System.err.println("[编排守门] profile 未声明 flow（系统标准编排）——拒绝开工。");
+            System.err.println("  修法：在 profile 加 {\"flow\":{\"name\":\"<标准流>\",\"version\":\"v1\"}}，删掉自带 workflow.stages，");
+            System.err.println("        只保留 paths 数据与 flow.args 参数微调；确需临时 adhoc 请追加 --allow-adhoc。");
+            System.err.println("  可用标准流：");
+            printAvailableFlows("    ");
+            return false;
+        }
+
+        String name = Json.str(flowDecl, "name");
+        String ver = Json.strOr(flowDecl, "version", "");
+        var tplOpt = StandardFlows.find(StandardFlows.dir(), name, ver);
+        if (tplOpt.isEmpty()) {
+            System.err.println("[GUARD] REJECT reason=unknown-flow name=" + name + (ver.isEmpty() ? "" : "/" + ver));
+            System.err.println("[编排守门] 未找到标准流: " + name + (ver.isEmpty() ? "" : "/" + ver));
+            System.err.println("  可用标准流：");
+            printAvailableFlows("    ");
+            return false;
+        }
+        var tpl = tplOpt.get();
+        Map<String, Object> argOverrides = flowDecl.get("args") instanceof Map<?, ?> ao
+                ? (Map<String, Object>) ao : Map.of();
+
+        if (hasAdhoc) {
+            var r = StandardFlows.lint(tpl, new ArrayList<>(Json.arrOr(wfDecl, "stages")), null, Set.of());
+            if (prodline.kernel.Capability.ActionResult.FAIL.equals(r.status())) {
+                System.err.println("[GUARD] REJECT reason=flow-drift flow=" + name + "/" + tpl.version()
+                        + " nIssues=" + (r.data().get("issues") instanceof List<?> li2 ? li2.size() : 0));
+                System.err.println("[编排守门] 自带 workflow.stages 与标准流 " + name + "/" + tpl.version() + " 不一致，拒绝开工：");
+                Object iss = r.data().get("issues");
+                if (iss instanceof List<?> li) for (Object x : li) System.err.println("  - " + x);
+                System.err.println("  修法：删掉 profile 里的 workflow.stages（结构由标准流供给，参数微调走 flow.args）。");
+                return false;
+            }
+            System.out.println("[GUARD] ACCEPT mode=adopted-stages-verified flow=" + name + "/" + tpl.version());
+            System.out.println("[编排守门] 自带编排已通过标准流结构校验 " + name + "/" + tpl.version()
+                    + "（R1–R5；R6 action 注册校验由运行时 flow.lint 阶段补）");
+            return true;
+        }
+
+        Map<String, Object> wf = profile.get("workflow") instanceof Map<?, ?> w0
+                ? new LinkedHashMap<>((Map<String, Object>) w0) : new LinkedHashMap<>();
+        wf.put("stages", StandardFlows.inject(tpl, argOverrides));
+        profile.put("workflow", wf);
+        System.out.println("[GUARD] ACCEPT mode=standard-flow flow=" + name + "/" + tpl.version()
+                + " stages=" + StandardFlows.inject(tpl, Map.of()).size());
+        System.out.println("[编排守门] 采用标准流 " + name + "/" + tpl.version() + "（"
+                + StandardFlows.inject(tpl, Map.of()).size() + " 阶段）——改结构请改 flows/ 资产，不在 profile 改");
+        return true;
+    }
+
     private static java.net.URI URI(String u) { return java.net.URI.create(u); }
 
     private static int runCmd(String[] a) throws Exception {
@@ -166,6 +255,13 @@ public final class Main {
             System.out.println("[resume] " + resumeDir + "：已完成 " + doneCnt + " 个 stage（仅 PASS；"
                     + "重跑: " + rerunStages + "）");
         }
+        // ── 编排守门（2026-10-03 立）───────────────────────────────────────────────
+        // 编排结构（stage DAG）是系统资产：flows/<name>.v<n>.json，受仓库管控。
+        // 项目只能「声明用哪条流 + 填 paths/args」，不得自带 DAG 改写结构：
+        //   声明 flow 且不自带 stages   → 采用标准流 DAG（推荐，天然合规）
+        //   声明 flow 且自带 stages     → 必须与标准流 lint(R1-R5) 一致，不一致即拒跑
+        //   未声明 flow 且自带 stages   → 默认拒跑（fail-closed），除非显式 --allow-adhoc
+        if (!guardFlow(profile, a)) return 2;
         List<prodline.workflow.WorkflowEngine.StageDef> stages = WorkflowEngine.parseStages(profile);
         if (from != null) {
             boolean seen = false;

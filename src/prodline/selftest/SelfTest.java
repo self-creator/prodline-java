@@ -53,6 +53,7 @@ public final class SelfTest {
             t19_tomatoKnowledge();
             t20_protocolClean();
             t21_resumeRebuild();
+            t23_standardFlowGuard();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -551,6 +552,12 @@ public final class SelfTest {
                 } catch (Exception ignore) { }
             });
         }
+        // 标准编排资产同样属协议，一并纳入洁净哨兵（2026-10-03 新增 flows/）
+        if (Files.isDirectory(Path.of("flows"))) {
+            try (Stream<Path> ls = Files.list(Path.of("flows"))) {
+                ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> scan(f, hits));
+            }
+        }
         check("T20 协议洁净: src/+profiles/ 零盘符/零具体项目名", hits.isEmpty(),
                 hits.size() > 0 ? hits.get(0) + (hits.size() > 1 ? " 等" + hits.size() + "处" : "") : null);
     }
@@ -577,6 +584,107 @@ public final class SelfTest {
                 if (s.contains(bad)) { hits.add(name + " 项目名[" + bad + "]"); return; }
             }
         } catch (Exception ignore) { }
+    }
+
+    // ── T23 标准编排守门（2026-10-03 立：编排结构回归系统资产，项目不得自带 DAG 改写）──
+    @SuppressWarnings("unchecked")
+    private static void t23_standardFlowGuard() {
+        var flows = prodline.workflow.StandardFlows.dir();
+        var all = prodline.workflow.StandardFlows.all(flows);
+        check("T23 标准编排资产可被发现（flows/ 非空）", !all.isEmpty(), "dir=" + flows);
+
+        var opt = prodline.workflow.StandardFlows.find(flows, "trailer", "v1");
+        if (opt.isEmpty()) { check("T23 取标准流 trailer/v1", false, "未找到（dir=" + flows + "）"); return; }
+        var tpl = opt.get();
+        java.util.Set<String> known = new java.util.LinkedHashSet<>();
+        for (Object o : tpl.stages()) known.add(Json.str((Map<String, Object>) o, "action"));
+
+        // ① 标准结构自洽 → PASS（守卫不能恒真：真漂移必须 FAIL）
+        var self = prodline.workflow.StandardFlows.lint(tpl, null, known, java.util.Set.of());
+        check("T23 flow.lint: 标准结构自洽 PASS", Capability.ActionResult.PASS.equals(self.status()),
+                String.valueOf(self.data().get("issues")));
+
+        // ② 缺必经阶段 → R1
+        List<Object> drop = new ArrayList<>();
+        String reqId = tpl.required().isEmpty() ? "" : tpl.required().get(0);
+        for (Object o : tpl.stages()) {
+            Map<String, Object> m = new java.util.LinkedHashMap<>((Map<String, Object>) o);
+            if (!reqId.equals(Json.str(m, "id"))) drop.add(m);
+        }
+        var r1 = prodline.workflow.StandardFlows.lint(tpl, drop, null, java.util.Set.of());
+        check("T23 flow.lint: 缺必经阶段 FAIL(R1)", Capability.ActionResult.FAIL.equals(r1.status())
+                && String.valueOf(r1.data().get("issues")).contains("R1")
+                && String.valueOf(r1.data().get("issues")).contains(reqId),
+                String.valueOf(r1.data().get("issues")));
+
+        // ③ action 被改写 → R3
+        Map<String, Object> first = new java.util.LinkedHashMap<>((Map<String, Object>) tpl.stages().get(0));
+        first.put("action", "x.rewritten");
+        List<Object> rew = new ArrayList<>();
+        rew.add(first);
+        for (int i = 1; i < tpl.stages().size(); i++) rew.add(tpl.stages().get(i));
+        var r3 = prodline.workflow.StandardFlows.lint(tpl, rew, null, java.util.Set.of());
+        check("T23 flow.lint: action 被改写 FAIL(R3)", Capability.ActionResult.FAIL.equals(r3.status())
+                && String.valueOf(r3.data().get("issues")).contains("R3"), String.valueOf(r3.data().get("issues")));
+
+        // ④ 依赖被削弱（删掉等待）→ R4
+        List<Object> weak = new ArrayList<>();
+        for (Object o : tpl.stages()) {
+            Map<String, Object> m = new java.util.LinkedHashMap<>((Map<String, Object>) o);
+            if (!Json.arrOr(m, "waits").isEmpty()) m.put("waits", new ArrayList<>());
+            weak.add(m);
+        }
+        var r4 = prodline.workflow.StandardFlows.lint(tpl, weak, null, java.util.Set.of());
+        check("T23 flow.lint: 删依赖绕过门禁 FAIL(R4)", Capability.ActionResult.FAIL.equals(r4.status())
+                && String.valueOf(r4.data().get("issues")).contains("R4"), String.valueOf(r4.data().get("issues")));
+
+        // ⑤ 顺序漂移（整体倒序）→ R5
+        List<Object> rev = new ArrayList<>();
+        for (int i = tpl.stages().size() - 1; i >= 0; i--) rev.add(tpl.stages().get(i));
+        var r5 = prodline.workflow.StandardFlows.lint(tpl, rev, null, java.util.Set.of());
+        check("T23 flow.lint: 顺序漂移 FAIL(R5)", Capability.ActionResult.FAIL.equals(r5.status())
+                && String.valueOf(r5.data().get("issues")).contains("R5"), String.valueOf(r5.data().get("issues")));
+
+        // ⑥ 未注册 action → R6
+        var r6 = prodline.workflow.StandardFlows.lint(tpl, null, java.util.Set.of("nothing.registered"), java.util.Set.of());
+        check("T23 flow.lint: 未注册 action FAIL(R6)", Capability.ActionResult.FAIL.equals(r6.status())
+                && String.valueOf(r6.data().get("issues")).contains("R6"), String.valueOf(r6.data().get("issues")));
+
+        // ⑦ 凭空新增阶段 → R2
+        List<Object> extra = new ArrayList<>(tpl.stages());
+        extra.add(java.util.Map.of("id", "smuggle", "action", "exec.run"));
+        var r2 = prodline.workflow.StandardFlows.lint(tpl, extra, null, java.util.Set.of());
+        boolean r2fail = Capability.ActionResult.FAIL.equals(r2.status())
+                && String.valueOf(r2.data().get("issues")).contains("R2");
+        // 白名单内允许（契约要放行合法扩展）
+        var r2ok = prodline.workflow.StandardFlows.lint(tpl, extra, null, java.util.Set.of("smuggle"));
+        check("T23 flow.lint: 非白名单阶段 FAIL(R2)、白名单可放行",
+                r2fail && Capability.ActionResult.PASS.equals(r2ok.status()),
+                "fail=" + r2.data().get("issues") + " allow=" + r2ok.data().get("issues"));
+
+        // ⑧ inject：结构不可改、参数可微调
+        List<Object> inj = prodline.workflow.StandardFlows.inject(tpl, Map.of());
+        Map<String, Object> patchStage = new java.util.LinkedHashMap<>();
+        patchStage.put("tile", "512");
+        List<Object> injPatch = prodline.workflow.StandardFlows.inject(tpl,
+                Map.of(Json.str((Map<String, Object>) tpl.stages().get(0), "id"), patchStage));
+        Map<String, Object> injFirst = (Map<String, Object>) injPatch.get(0);
+        Object injArgs = injFirst.get("args");
+        boolean patchOk = inj.size() == tpl.stages().size()
+                && injArgs instanceof Map<?, ?> ia && "512".equals(String.valueOf(ia.get("tile")));
+        check("T23 flow.inject: 阶段数与标准一致、flow.args 参数级覆盖生效", patchOk,
+                "size=" + inj.size() + " vs " + tpl.stages().size());
+
+        // ⑨ paths 绑定解析（含嵌套 list）＋齐备/缺失判定
+        List<String> keys = prodline.workflow.StandardFlows.referencedPathKeys(tpl.stages());
+        var miss = prodline.workflow.StandardFlows.resolve(tpl, Map.of());
+        Map<String, Object> full = new java.util.LinkedHashMap<>();
+        for (String k : keys) full.put(k, "v");
+        var okr = prodline.workflow.StandardFlows.resolve(tpl, full);
+        check("T23 flow.resolve: 能扫出 @paths 绑定键，缺 FAIL / 齐 PASS",
+                !keys.isEmpty() && Capability.ActionResult.FAIL.equals(miss.status())
+                        && Capability.ActionResult.PASS.equals(okr.status()),
+                "keys=" + keys.size() + " miss=" + miss.status() + " ok=" + okr.status());
     }
 
     // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────

@@ -1,0 +1,135 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧）：预告片／短片通用链。编排结构由本文件定义、受仓库管控；项目只能引用并填 paths 与 flow.args，不得自带 DAG 改写。",
+ "name": "trailer",
+ "version": "v1",
+ "title": "预告片标准链：创意包检查→标准后处理（真超分＋空放大验收＋伪字擦除＋红果规整）→空放大抽检→按剪辑单装配→成片伪字扫描",
+ "required": [
+   "creative",
+   "postprocess",
+   "srcheck",
+   "assemble",
+   "textcheck"
+ ],
+ "extendAllow": [],
+ "stages": [
+   {
+     "id": "creative",
+     "action": "gates.requires",
+     "args": {
+       "requires": [
+         "@paths.script",
+         "@paths.storyboard",
+         "@paths.charCardDir"
+       ]
+     },
+     "_note": "创意内容包：剧本／分镜／角色表缺一即拒跑——内容不过关不许开工（取优自 prodline-capability flow-run check 契约）",
+     "waits": []
+   },
+   {
+     "id": "postprocess",
+     "action": "exec.run",
+     "args": {
+       "cmd": [
+         "@paths.python",
+         "@paths.capabilityEntry",
+         "run",
+         "upscale",
+         "--",
+         "postprocess",
+         "--raw-dir",
+         "@paths.rawDir",
+         "--final-dir",
+         "@paths.finalDir",
+         "--scale",
+         "4",
+         "--tile",
+         "384"
+       ],
+       "env": [
+         "PRODLINE_PROJECT=@paths.capProject",
+         "UPSCALE_PROVIDER=@paths.upscaleProvider",
+         "UPSCALE_BIN=@paths.upscaleBin",
+         "UPSCALE_MODEL=@paths.upscaleModel"
+       ],
+       "timeoutSec": 14400,
+       "expectExists": [
+         "@paths.finalDir"
+       ]
+     },
+     "_note": "调 Python 产线系统能力 upscale/postprocess：真超分→sr-check 空放大验收→伪字擦除→红果规整（provider 未配置即 fail-closed，绝不退回 lanczos 空放大）",
+     "waits": [
+       "stage.creative.done"
+     ]
+   },
+   {
+     "id": "srcheck",
+     "action": "exec.run",
+     "args": {
+       "cmd": [
+         "@paths.python",
+         "@paths.capabilityEntry",
+         "run",
+         "upscale",
+         "--",
+         "sr-check",
+         "--raw",
+         "@paths.sampleRaw",
+         "--delivered",
+         "@paths.sampleUp",
+         "--json",
+         "@paths.srCheckJson"
+       ],
+       "env": [
+         "PRODLINE_PROJECT=@paths.capProject"
+       ],
+       "timeoutSec": 600
+     },
+     "_note": "空放大抽检：PSNR 高于阈值即判定为纯插值空放大并判 FAIL，糊片不得进成片",
+     "waits": [
+       "stage.postprocess.done"
+     ]
+   },
+   {
+     "id": "assemble",
+     "action": "edit.assemble",
+     "args": {
+       "edl": "@paths.edl",
+       "clipsDir": "@paths.finalDir",
+       "clipPrefix": "@paths.clipPrefix",
+       "clipSuffix": "@paths.clipSuffix",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.expectedFinal"
+     },
+     "_note": "按剪辑单装配（系统原生能力）：先校验 EDL 引用的段齐备再重编码拼接＋混音；字幕烧录能力尚未内置，属已知待补项",
+     "waits": [
+       "stage.srcheck.done"
+     ]
+   },
+   {
+     "id": "textcheck",
+     "action": "exec.run",
+     "args": {
+       "cmd": [
+         "@paths.vsrPython",
+         "@paths.capabilityEntry",
+         "run",
+         "erase-text",
+         "--",
+         "--video",
+         "@paths.expectedFinal",
+         "--detect-only"
+       ],
+       "env": [
+         "PRODLINE_PROJECT=@paths.capProject"
+       ],
+       "timeoutSec": 3600
+     },
+     "_note": "成片全片伪字扫描：画面内幻觉文字位置清单（漏检等于观感上的重复字幕）",
+     "waits": [
+       "stage.assemble.done"
+     ]
+   }
+ ]
+}

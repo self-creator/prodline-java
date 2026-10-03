@@ -38,8 +38,15 @@ public final class ExecPlugin implements Capability {
         String cwd = Json.strOr(args, "cwd", null);
         long timeout = Json.longOr(args, "timeoutSec", 600);
         Path cwdPath = cwd == null ? null : Path.of(cwd);
+        // per-stage 环境变量（如 UPSCALE_PROVIDER/UPSCALE_BIN/UPSCALE_MODEL），叠加在继承环境之上
+        java.util.Map<String, String> envOverride = new java.util.LinkedHashMap<>();
+        for (Object o2 : Json.arrOr(args, "env")) {
+            String kv = String.valueOf(o2);
+            int eq = kv.indexOf('=');
+            if (eq > 0) envOverride.put(kv.substring(0, eq), kv.substring(eq + 1));
+        }
 
-        Proc.Out o = Proc.run(cmd, cwdPath, null, timeout);
+        Proc.Out o = Proc.run(cmd, cwdPath, envOverride.isEmpty() ? null : envOverride, timeout);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("exit", o.code());
         d.put("stderrTail", o.tail(12));

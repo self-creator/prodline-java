@@ -1,0 +1,177 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）：项目只能『引用』这条流并填 paths/flow.args，不得改写结构。",
+ "name": "drama-episode",
+ "version": "v1",
+ "title": "单集正片标准链：创意包检查→G0 分镜门禁→出片→时长门禁→参考图台账→混音→音频门禁→成片→成片门禁→归档",
+ "required": [
+   "creative",
+   "g0",
+   "gen",
+   "g1",
+   "audio",
+   "g2",
+   "final",
+   "g3"
+ ],
+ "extendAllow": [
+   "g4",
+   "archive",
+   "archive_audio"
+ ],
+ "stages": [
+   {
+     "id": "creative",
+     "action": "gates.requires",
+     "args": {
+       "requires": [
+         "@paths.storyboard",
+         "@paths.charCardDir",
+         "@paths.sceneLibDir"
+       ]
+     },
+     "_note": "创意内容包存在性检查：缺任一项即列缺失清单并拒跑后续（风险前移，不烧卡）",
+     "waits": []
+   },
+   {
+     "id": "g0",
+     "action": "gates.storyboard",
+     "args": {
+       "storyboard": "@paths.storyboard",
+       "charsDir": "@paths.charCardDir",
+       "scenesDir": "@paths.sceneLibDir",
+       "requireVisualBasis": true
+     },
+     "_note": "G0 分镜前置门禁：锚点齐备＋visualBasis／角色卡／场景图实存——不进 gen 就拦",
+     "waits": [
+       "stage.creative.done"
+     ]
+   },
+   {
+     "id": "gen",
+     "action": "v41.gen",
+     "args": {
+       "start": 1
+     },
+     "waits": [
+       "stage.g0.done"
+     ]
+   },
+   {
+     "id": "g1",
+     "action": "gates.shotDurations",
+     "args": {
+       "shotsDir": "@paths.shotsDir",
+       "shotsPrefix": "@paths.shotPrefix",
+       "shotsSuffix": "@paths.shotSuffix",
+       "storyboard": "@paths.storyboard",
+       "fps": 16
+     },
+     "_note": "G1 时长门禁：单镜时长偏差超阈值即拦，避免靠肉眼发现错镜",
+     "waits": [
+       "stage.gen.done"
+     ]
+   },
+   {
+     "id": "g4",
+     "action": "gates.referenceGraph",
+     "args": {
+       "storyboard": "@paths.storyboard",
+       "edl": "@paths.edl"
+     },
+     "_note": "参考图—分镜一致性台账（告警型：记 limitation，不阻断）",
+     "waits": [
+       "stage.g1.done"
+     ]
+   },
+   {
+     "id": "audio",
+     "action": "v41.audio",
+     "args": {},
+     "waits": [
+       "gate.g1.recorded"
+     ]
+   },
+   {
+     "id": "g2",
+     "action": "gates.audioSegments",
+     "args": {
+       "audioDir": "@paths.audioDir",
+       "segments": [
+         {
+           "prefix": "nar",
+           "suffix": ".mp3"
+         },
+         {
+           "prefix": "dlg",
+           "suffix": ".mp3"
+         }
+       ],
+       "expectedCount": 12,
+       "freshMinutes": 720,
+       "requireTag": false,
+       "runTag": "@paths.runTag"
+     },
+     "waits": [
+       "stage.audio.done"
+     ]
+   },
+   {
+     "id": "final",
+     "action": "edit.assemble",
+     "args": {
+       "edl": "@paths.edl",
+       "clipsDir": "@paths.shotsDir",
+       "clipPrefix": "@paths.shotPrefix",
+       "clipSuffix": "@paths.shotSuffix",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.expectedFinal"
+     },
+     "waits": [
+       "stage.g2.done"
+     ]
+   },
+   {
+     "id": "g3",
+     "action": "gates.final",
+     "args": {
+       "video": "@paths.expectedFinal",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "toleranceSec": 0.5,
+       "expectResolution": "@paths.expectResolution",
+       "storyboard": "@paths.storyboard",
+       "charRefsDir": "@paths.charRefsDir",
+       "requireWhisper": false
+     },
+     "waits": [
+       "stage.final.done"
+     ]
+   },
+   {
+     "id": "archive",
+     "action": "archive.copy",
+     "args": {
+       "from": "@paths.expectedFinal",
+       "toDir": "@paths.finalOutDir",
+       "name": "@paths.archiveVideoName"
+     },
+     "waits": [
+       "stage.g3.done"
+     ]
+   },
+   {
+     "id": "archive_audio",
+     "action": "archive.copy",
+     "args": {
+       "from": "@paths.mixedAudio",
+       "toDir": "@paths.audioOutDir",
+       "name": "@paths.archiveAudioName"
+     },
+     "waits": [
+       "stage.archive.done"
+     ]
+   }
+ ]
+}

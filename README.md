@@ -102,6 +102,40 @@ java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main run --profile <...>/pro
 java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main verify --profile <...> --runDir <runsDir>/<runId>
 ```
 
+## 🔒 编排是系统资产，项目不得随便改（2026-10-03 新增约束）
+
+> 起因：早期把整个 `workflow.stages` DAG 写在项目 profile 里 → 每个项目抄一份、顺序随便调、
+> 门禁随便拿掉，「标准工作流」退化成人人可改的配置，与手工拼装没有区别。现已收紧：
+
+| 层 | 放什么 | 谁改 |
+|---|---|---|
+| **编排结构**（stage DAG／必经阶段／依赖／顺序） | `flows/<name>.v<n>.json`（仓库内，`_schema: prodline-java/flow-template/v1`） | 改必须走仓库改动＋自检，所有人共用同一份 |
+| **项目数据**（paths、runTag、参数微调 `flow.args`） | 项目侧 `产线/_project_data/*.json` | 项目随便填 |
+
+profile 只声明「用哪条流」，编排由引擎注入：
+
+```json
+{ "flow": { "name": "trailer", "version": "v1",
+            "args": { "postprocess": { "tile": "512" } } } }
+```
+
+**守门规则**（`flow.lint`，任一命中即拒绝开工，`flow-drift`）：
+
+| 规则 | 拦什么 |
+|---|---|
+| R1 | 缺必经阶段（未跑超分／空放大验收／伪字扫描就出片） |
+| R2 | 凭空新增非白名单阶段（可用标准流的 `extendAllow` 显式开放） |
+| R3 | 同一阶段 action 被改写（把 `exec.run` 换成别的实现） |
+| R4 | 依赖被削弱（删掉 `waits` 绕过前序门禁） |
+| R5 | 顺序漂移（阶段相对次序与标准流不一致） |
+| R6 | 用了未注册的 action（拼写错误的 action 不得静默变成 SKIP） |
+
+- 查看可用标准编排：`prodline flows`
+- 临时用自带编排：**默认拒跑**，须显式 `--allow-adhoc`（会打印 `[GUARD] ACCEPT mode=adhoc warning=…` 留痕）
+- 编排也能被调用：`flow.list` / `flow.resolve` / `flow.lint` 三个 action（可作为工作流的阶段）
+- ⚠️ 改了 `flows/` 必须重跑 `bash build.sh`（会拷进 `out/flows`）；副本过期时引擎会主动告警，
+  避免「改了编排却静默读到旧版」
+
 ## 工作流怎么配（项目侧，一份 JSON）
 
 每个 stage 四要素：`id` / `action`（能力插件注册的 action）/ `args` / `waits`（等待的事件）。
