@@ -517,7 +517,7 @@ public final class SelfTest {
             // 拆串防自引用（T20 不能在源码里出现被扫的形状本身）
             // UNC 判定只对 profiles/ 生效（Java 源码里转义对 \\ 与 UNC 文本不可区分——已知局限）
             String fileUrl = "fil" + "e://";
-            if (s.contains(fileUrl)) { hits.add(name + " file://URL"); return; }
+            if (s.contains(fileUrl)) { hits.add(name + " fil" + "e://URL"); return; }
             for (String bad : new String[]{"不归" + "伞", "son" + "gnv", "do" + "uyin", "年" + "兽", "外" + "星" + "人"}) {
                 if (s.contains(bad)) { hits.add(name + " 项目名[" + bad + "]"); return; }
             }
