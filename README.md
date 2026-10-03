@@ -170,6 +170,7 @@ g_hook(钩子)─┘
 | `tomato.pollution` | 叙述层术语泄漏（17 词黑名单，引号内台词合法；「钩子」带上下文判据——"挂在钩子上的布"不误报）/对读者喊话/**叙述者口呼禁名**（`spokenForbidden`：第一人称叙述者不得出口的名字清单，只拦"我说：…"引语，他人说/文书引用合法——台账禁呼名类硬约束的机判化）；半角引号=排版卫生仅警告 | FAIL |
 | `tomato.chapterHook` | 章末钩子存在性（启发式软指标，requireHook=true 升级 FAIL） | 默认 PASS+数据 |
 | `tomato.dailyQuota` | 上传切片 ≤9500 字/份（Lv.0/1 每日额度保守值） | FAIL |
+| `tomato.uat` | **UAT 必检**：`uatDir` 下最新复检报告（文件名含 `reportKeywords`）必须 ① 在位 ② 比正文最新修改新（"有修改必全量复测"铁律）③ 最终结论含 `verdictTerm`（默认"放行"，"不放行"FAIL）。无在位且不过期的复检报告 → 不许重建上传件/交付 | FAIL |
 
 | `tomato.knowledge` | **专家知识库随插件走**：vendored `knowledge/tomato/`（SKILL.md＋52 份 references 七大组＋22 个诊断脚本）。校验在位并输出资源地图——写作 agent 照单读：开书前 B 组/写正文前 C 组/长篇续航 D 组/运营合规 F·G 组 | PASS（库缺失 FAIL） |
 | `tomato.tool` | 白名单调用 22 个诊断脚本（`tool` 名必须实存且纯 ASCII 标识符；toolArgs 透传），证据进台账 | 退出码非 0 FAIL |

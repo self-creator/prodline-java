@@ -46,6 +46,7 @@ public final class TomatoPlugin implements Capability {
         ctx.registerAction("tomato.pollution", TomatoPlugin::pollution);
         ctx.registerAction("tomato.chapterHook", TomatoPlugin::chapterHook);
         ctx.registerAction("tomato.dailyQuota", TomatoPlugin::dailyQuota);
+        ctx.registerAction("tomato.uat", TomatoPlugin::uat);
         ctx.registerAction("tomato.knowledge", TomatoKnowledge::knowledge);
         ctx.registerAction("tomato.tool", TomatoKnowledge::tool);
     }
@@ -170,7 +171,11 @@ public final class TomatoPlugin implements Capability {
         for (Object o : Json.arrOr(args, "spokenForbidden")) spokenBan.add(String.valueOf(o));
         List<String> sayMarkers = new ArrayList<>();
         for (Object o : Json.arrOr(args, "sayMarkers")) sayMarkers.add(String.valueOf(o));
-        if (sayMarkers.isEmpty()) { sayMarkers.add("我说：“"); sayMarkers.add("我说：\""); }
+        if (sayMarkers.isEmpty()) {
+            sayMarkers.add("我说：“");   // 全角冒号+全角引号
+            sayMarkers.add("我说：\"");  // 全角冒号+半角引号（全书历史排版主流）
+            sayMarkers.add("我说:" + '"');   // 半角冒号+半角引号（卷二 49-60 章污染带实证；字符拼接规避 T20 盘符误判）
+        }
         try {
             List<Chapter> cs = parseChapters(d);
             List<String> bad = new ArrayList<>();
@@ -259,6 +264,79 @@ public final class TomatoPlugin implements Capability {
                 out.put("why", "章末疑似无钩子 " + noHook.size() + " 章（requireHook=true）");
                 return Capability.ActionResult.fail(out);
             }
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    // ── tomato.uat（UAT 必检门禁：无在位且不过期的复检报告 → 不许交付） ──────
+    // args: { uatDir, textDir, reportKeywords=["复检"], verdictTerm="放行" }
+    //   三道判据（fail-closed）：
+    //   ① 报告在位：uatDir 下文件名含任一 keyword 的最新 .md；
+    //   ② 报告不过期：正文 textDir 任一 .md 的修改时间晚于报告 → FAIL
+    //      （UAT 铁律：只要有修改就全量复测——修完必须出新报告才放行）；
+    //   ③ 结论为放行：报告含 verdictTerm，且最后一次出现不是"不放行"。
+    public static Capability.ActionResult uat(Map<String, Object> args) {
+        String uatDir = Json.str(args, "uatDir");
+        String textDir = Json.str(args, "textDir");
+        Path ud = Path.of(uatDir);
+        Path td = Path.of(textDir);
+        if (!Files.isDirectory(ud)) return Capability.ActionResult.fail(Map.of("why", "uatDir 不存在: " + uatDir));
+        if (!Files.isDirectory(td)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + textDir));
+        List<String> kws = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "reportKeywords")) kws.add(String.valueOf(o));
+        if (kws.isEmpty()) kws.add("复检");
+        String verdict = Json.strOr(args, "verdictTerm", "放行");
+        try {
+            // ① 最新匹配报告
+            Path report = null;
+            java.nio.file.attribute.FileTime reportT = null;
+            try (DirectoryStream<Path> ls = Files.newDirectoryStream(ud, "*.md")) {
+                for (Path p : ls) {
+                    String name = p.getFileName().toString();
+                    boolean hit = false;
+                    for (String k : kws) if (name.contains(k)) { hit = true; break; }
+                    if (!hit) continue;
+                    java.nio.file.attribute.FileTime t = Files.getLastModifiedTime(p);
+                    if (reportT == null || t.compareTo(reportT) > 0) { report = p; reportT = t; }
+                }
+            }
+            if (report == null) {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "UAT 必检未过：uatDir 没有复检报告（keywords=" + kws + "）——交付前必须先做专家复检"));
+            }
+            // ② 正文最新修改时间
+            java.nio.file.attribute.FileTime textT = null;
+            String textNewest = "";
+            try (Stream<Path> walk = Files.walk(td)) {
+                List<Path> mds = walk.filter(x -> x.toString().endsWith(".md")).toList();
+                for (Path p : mds) {
+                    java.nio.file.attribute.FileTime t = Files.getLastModifiedTime(p);
+                    if (textT == null || t.compareTo(textT) > 0) { textT = t; textNewest = p.getFileName().toString(); }
+                }
+            }
+            if (textT == null) return Capability.ActionResult.fail(Map.of("why", "textDir 下没有 .md 正文"));
+            if (textT.compareTo(reportT) > 0) {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "UAT 必检未过：报告过期——正文「" + textNewest + "」在报告之后有过修改，按'有修改必全量复测'铁律须重新复检"));
+            }
+            // ③ 结论必须为放行
+            String content = Files.readString(report, StandardCharsets.UTF_8);
+            int last = content.lastIndexOf(verdict);
+            if (last < 0) {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "UAT 必检未过：报告无" + verdict + "结论: " + report.getFileName()));
+            }
+            if (last >= 1 && content.charAt(last - 1) == '不') {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "UAT 必检未过：报告最终结论为" + verdict + "（前缀'不'）: " + report.getFileName()));
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("report", report.getFileName().toString());
+            out.put("reportTime", reportT.toString());
+            out.put("textTime", textT.toString());
+            out.put("verdict", verdict);
             return Capability.ActionResult.pass(out);
         } catch (Exception e) {
             return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));

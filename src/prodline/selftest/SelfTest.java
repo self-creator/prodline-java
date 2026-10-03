@@ -456,17 +456,47 @@ public final class SelfTest {
                 "wc=" + r1.status() + " pol=" + r2.status() + " hook=" + r3.status() + " cn=" + cn
                         + " quota=" + r4.status() + " hookOk=" + hookOk);
         // ⑥ 叙述者口呼禁名（63 号复检 P0-1 实证）：我说："张三" → 拦；他人说 → 不拦
+        //    含半角冒号形态（卷二 49-60 章污染带，第三段留痕 P0-N1 实证：59 章 我说:" 漏网）
         Files.writeString(text.resolve("04.md"),
-                "# 第四章 试刀\n\n" + pad + "\n\n我说：\"张三在山下。\"\n\n他说：\"张三在山下。\"\n");
+                "# 第四章 试刀\n\n" + pad + "\n\n我说：\"张三在山下。\"\n\n他说：\"张三在山下。\"\n\n"
+                        + "我说:" + '"' + "张三在山上。" + '"' + "\n");
         var r6 = prodline.plugins.TomatoPlugin.pollution(java.util.Map.of(
                 "textDir", text.toString(), "spokenForbidden", java.util.List.of("张三")));
         String spokenErrs = String.valueOf(r6.data().get("violations"));
         int spokenHits = spokenErrs.split("叙述者口呼禁名", -1).length - 1;
         boolean spokenFail = Capability.ActionResult.FAIL.equals(r6.status())
-                && spokenHits == 1;  // 只拦"我说："那行，"他说："合法
+                && spokenHits == 2;  // 全角冒号+半角冒号两种"我说"都拦，"他说"合法
         Files.delete(text.resolve("04.md"));
         check("T18b tomato: 叙述者口呼禁名拦我说/他人说不拦",
                 spokenFail, "spoken=" + r6.status() + " hits=" + spokenHits);
+        // ⑦ UAT 必检门禁：无报告FAIL/报告过期FAIL/放行PASS/不放行FAIL
+        Path uat = dir.resolve("30-质检报告"); Files.createDirectories(uat);
+        var uatArgs = java.util.Map.<String, Object>of(
+                "uatDir", uat.toString(), "textDir", text.toString());
+        boolean noReport = Capability.ActionResult.FAIL.equals(
+                prodline.plugins.TomatoPlugin.uat(uatArgs).status());                     // ① 无报告
+        Path rp = uat.resolve("63-单元O复检报告.md");
+        Files.writeString(rp, "## 五、最终裁决\n\n**放行。**\n");
+        java.nio.file.attribute.FileTime tOld = java.nio.file.attribute.FileTime.fromMillis(1000000000000L);
+        java.nio.file.attribute.FileTime tMid = java.nio.file.attribute.FileTime.fromMillis(1000000000001L);
+        java.nio.file.attribute.FileTime tNew = java.nio.file.attribute.FileTime.fromMillis(1000000000002L);
+        Files.setLastModifiedTime(rp, tMid);
+        Files.setLastModifiedTime(text.resolve("01.md"), tOld);   // 正文旧 → 报告有效
+        Files.setLastModifiedTime(text.resolve("02.md"), tOld);
+        Files.setLastModifiedTime(text.resolve("03.md"), tOld);
+        boolean passOk = Capability.ActionResult.PASS.equals(
+                prodline.plugins.TomatoPlugin.uat(uatArgs).status());                     // ③ 放行+未过期
+        Files.setLastModifiedTime(text.resolve("02.md"), tNew);   // 正文比报告新 → 过期
+        boolean staleFail = Capability.ActionResult.FAIL.equals(
+                prodline.plugins.TomatoPlugin.uat(uatArgs).status());                     // ② 过期
+        Files.writeString(uat.resolve("64-旧轮复检.md"), "本轮不放行。\n");
+        Files.setLastModifiedTime(uat.resolve("64-旧轮复检.md"), tNew);           // 变成最新报告
+        boolean notPassFail = Capability.ActionResult.FAIL.equals(
+                prodline.plugins.TomatoPlugin.uat(uatArgs).status());                     // ④ 最终结论不放行
+        Files.delete(uat.resolve("64-旧轮复检.md"));
+        check("T18c tomato: UAT必检(无报告FAIL/过期FAIL/放行PASS/不放行FAIL)",
+                noReport && staleFail && passOk && notPassFail,
+                "noReport=" + noReport + " stale=" + staleFail + " pass=" + passOk + " notPass=" + notPassFail);
     }
 
     // ── T19 tomato 知识库 ───────────────────────────────────────────────────
