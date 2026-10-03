@@ -275,12 +275,33 @@ public final class Main {
         for (var e : byStage.entrySet()) System.out.printf("  %-10s %s%n", e.getKey(), e.getValue() == null ? "MISSING" : e.getValue());
         if (!anomalies.isEmpty()) { System.out.println("  台账异常: " + anomalies); return 1; }
         // V1 复检（三家一致）：SKIP（assumed-pass/blocked）≠ 验过——不计入可交付，进 limitations
-        boolean allPass = byStage.values().stream().allMatch(s -> "PASS".equals(s));
-        System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
+        // V3 复检 GLM 残留面：optional stage 失败=SKIP，若一并判不可交付则 optional 语义自相矛盾
+        //   → 豁免判据：SKIP 且该 stage 在 profile 里 optional=true 且 why 含"optional=true"
+        Map<String, Object> wfP = Json.obj(profile, "workflow");
+        java.util.Set<String> optionalStages = new java.util.HashSet<>();
+        for (Object o2 : Json.arrOr(wfP, "stages")) {
+            if (o2 instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("optional")))
+                optionalStages.add(String.valueOf(m.get("id")));
+        }
         Map<String, Map<String, Object>> dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runDir.getFileName().toString());
+        boolean allPass = byStage.entrySet().stream().allMatch(e -> {
+            String st = e.getValue();
+            if ("PASS".equals(st)) return true;
+            if ("SKIP".equals(st) && optionalStages.contains(e.getKey())) {
+                Map<String, Object> dd = dataByStage.getOrDefault(e.getKey(), Map.of());
+                return String.valueOf(dd.getOrDefault("why", "")).contains("optional=true");
+            }
+            return false;
+        });
+        System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
         List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
         List<String> fo = prodline.workflow.Limitations.failOverridden(ledger, runDir.getFileName().toString());
-        if (!fo.isEmpty()) lims.add("曾有 stage FAIL 后被重跑覆盖为 PASS（需人工确认修复真实成立）: " + fo);
+        // V3 复检 DeepSeek 高：曾FAIL重跑PASS 不能只列举——直接降级为不可交付（待人工确认）
+        boolean overridden = !fo.isEmpty();
+        if (overridden) {
+            lims.add("曾有 stage FAIL 后被重跑覆盖为 PASS（需人工确认修复真实成立后才可交付）: " + fo);
+            allPass = false;
+        }
         System.out.println("  本次没证明什么:");
         if (lims.isEmpty()) System.out.println("    （无——所有可验项均已验）");
         else for (String l : lims) System.out.println("    - " + l);

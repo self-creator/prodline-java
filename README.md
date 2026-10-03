@@ -210,6 +210,17 @@ prodline init --projectRoot "<父目录>/<新项目>" --slug <ascii名>
   跑前先探活 ComfyUI（fail-closed）；
 - 项目侧已有脚本（build_upload_md 等）不受影响；正文产线门禁照旧。
 
+## 运行语义（verify / resume / lock）
+
+- **可交付判定仅认 PASS**：SKIP（assumed-pass/blocked）一律不算过，进"本次没证明什么"；
+  **唯一豁免**：`optional=true` 的 stage 失败（SKIP 且 why 含 optional=true）——语义即"失败可继续"。
+- **曾 FAIL 后重跑 PASS**：`failOverridden` 会把该 stage 降级为**不可交付（待人工确认）**——
+  不允许历史失败被静默洗白。
+- **run.lock**：runDir 下的文件锁（tryLock），双开即退出码 3；**OS 级锁**——进程死（含 kill）自动释放，
+  崩溃后无需手工清锁，下次 resume 直接可跑。
+- **--resume <runDir>**：从台账重建已完成集合，**仅 status==PASS 才跳过**；
+  ERROR/SKIP/FAIL 一律重跑并打印重跑清单；resume 复用原 runId（台账连续）。
+
 ## 已知边界
 
 - `requireTag=true`（音段命名必须带 runTag）在现有 v41 命名下会 FAIL——先保持 false，
