@@ -81,6 +81,19 @@ public final class H3NativePlugin implements Capability {
             return Capability.ActionResult.fail(Map.of("why", "替换后模板不是合法 JSON 对象: " + e));
         }
         if (workflow.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "工作流模板为空"));
+        // ISS-4（2026-10-03 首跑实证）：模板里的 `_` 前缀元数据键（如 _note）若混进 /prompt，
+        // ComfyUI validate_prompt 遍历到字符串值直接 500 且报错不指向真因。fail-fast 点名 + 剥离。
+        List<String> meta = new ArrayList<>();
+        for (String k : new ArrayList<>(workflow.keySet())) {
+            if (k.startsWith("_")) { meta.add(k); workflow.remove(k); }
+        }
+        for (var e : workflow.entrySet()) {
+            if (!(e.getValue() instanceof Map)) {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "模板节点 \"" + e.getKey() + "\" 不是对象（缺 class_type/inputs 结构）"));
+            }
+        }
+        if (!meta.isEmpty()) System.out.println("[h3native] 模板元数据键已剥离（不进 /prompt）: " + meta);
 
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
         try {

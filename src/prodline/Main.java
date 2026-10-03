@@ -166,7 +166,10 @@ public final class Main {
      */
     @SuppressWarnings("unchecked")
     private static boolean guardFlow(Map<String, Object> profile, String[] a) {
-        Map<String, Object> flowDecl = Json.obj(profile, "flow");
+        // flow 是唯一缺省合法的字段（缺省 = adhoc 路径）——必须宽容取值；
+        // 用必填 obj() 会让 --allow-adhoc 分支成为死代码（ISS-1，2026-10-03 首跑实证）。
+        Map<String, Object> flowDecl = profile.get("flow") instanceof Map<?, ?> f0
+                ? (Map<String, Object>) f0 : Map.of();
         Map<String, Object> wfDecl = profile.get("workflow") instanceof Map<?, ?> w0
                 ? (Map<String, Object>) w0 : Map.of();
         boolean hasAdhoc = !Json.arrOr(wfDecl, "stages").isEmpty();
@@ -288,13 +291,26 @@ public final class Main {
         String from = argValue(a, "--fromStage");
         String skipArg = argValue(a, "--skip");
         if (skipArg != null) for (String s : skipArg.split(",")) skip.add(s.trim());
-        // --resume <runDir>：从台账重建已完成集合（只信 result），替代人工 --skip 记忆（V1 复检 DeepSeek 高危项）
+        // --resume <runDir|runId>：从台账重建已完成集合（只信 result），替代人工 --skip 记忆（V1 复检 DeepSeek 高危项）
+        // ISS-10（2026-10-03 首跑实证）：两种形态都收——传 runId 时自动拼 runsDir 前缀
         String resumeDir = argValue(a, "--resume");
         String resumeRunId = null;
         if (resumeDir != null) {
             Path rl = Path.of(resumeDir, "ledger.jsonl");
-            if (!Files.exists(rl)) { System.err.println("--resume 台账不存在: " + rl); return 2; }
-            resumeRunId = Path.of(resumeDir).getFileName().toString();
+            if (!Files.exists(rl)) {
+                Path runsRoot0 = Path.of(Json.strOr(profile, "runsDir", "runs"));
+                Path rl2 = runsRoot0.resolve(resumeDir).resolve("ledger.jsonl");
+                if (Files.exists(rl2)) {
+                    resumeDir = rl2.getParent().toString();
+                    rl = rl2;
+                } else {
+                    System.err.println("--resume 台账不存在（两种形态均未命中）: ");
+                    System.err.println("  runDir 形态: " + Path.of(resumeDir, "ledger.jsonl"));
+                    System.err.println("  runId  形态: " + rl2);
+                    return 2;
+                }
+            }
+            if (resumeRunId == null) resumeRunId = Path.of(resumeDir).getFileName().toString();
             Ledger rl2 = new Ledger(rl);
             int doneCnt = 0;
             List<String> rerunStages = new ArrayList<>();

@@ -27,6 +27,9 @@ import java.util.Map;
 public final class Ledger {
 
     private final Path file;
+    // 持柄追加写（ISS-2，2026-10-03 首跑实证）：每次 write 重新 open(APPEND) 在受限环境
+    // （沙箱文件写代理）下第二次写确定性 AccessDenied；持柄后同进程内追加全程复用同一句柄。
+    private java.nio.channels.FileChannel ch;
 
     public Ledger(Path file) { this.file = file; }
 
@@ -36,7 +39,12 @@ public final class Ledger {
         try {
             if (file.getParent() != null) Files.createDirectories(file.getParent());
             byte[] line = (Json.write(entry) + "\n").getBytes(StandardCharsets.UTF_8);
-            Files.write(file, line, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            if (ch == null) {
+                ch = java.nio.channels.FileChannel.open(file,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+            }
+            ch.write(java.nio.ByteBuffer.wrap(line));
+            ch.force(false);
             // 写后读回校验
             List<String> all = Files.readAllLines(file, StandardCharsets.UTF_8);
             if (all.isEmpty() || !all.get(all.size() - 1).equals(new String(line, StandardCharsets.UTF_8).trim())) {
@@ -157,7 +165,19 @@ public final class Ledger {
         for (Map<String, Object> row : r.rows()) {
             if (!"result".equals(String.valueOf(row.get("kind")))) continue;
             if (!runId.equals(String.valueOf(row.get("runId")))) continue;
-            out.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
+            String stage = String.valueOf(row.get("stage"));
+            String status = String.valueOf(row.get("status"));
+            // ISS-10b（2026-10-03 首跑实证）：resume 的 assumed-pass 行是**重述**不是**新验**——
+            // 它不得覆盖先前的真实 PASS，否则一次中断的 resume 会毒化信任判定，
+            // 导致下一次 resume 把已完成 stage 全部真重跑（代价实测 3.5h GPU）。
+            if ("SKIP".equals(status)) {
+                Object why = (row.get("data") instanceof Map<?, ?> dd) ? dd.get("why") : null;
+                if (String.valueOf(why).startsWith("assumed-pass") && out.containsKey(stage)
+                        && "PASS".equals(out.get(stage))) {
+                    continue; // 保留真实 PASS，不被 assumed-pass 重述覆盖
+                }
+            }
+            out.put(stage, status);
         }
         return out;
     }

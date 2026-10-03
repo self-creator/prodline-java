@@ -40,6 +40,7 @@ public final class SelfTest {
             t04_loaderIsolation();
             t05_eventBusThreadContract();
             t06_ledgerEvidenceChain();
+            t26_ledgerHeldChannelAndPoison();
             t07_engineEventDriven();
             t08_engineFailClosed();
             t09_engineOptionalAndResume();
@@ -233,6 +234,27 @@ public final class SelfTest {
         check("T6 台账: ABSENT≠通过/意图-结果配对/孤儿/连续重复才报/合法重跑不报/lastStatuses",
                 absentIsAnomaly && pendingGrace && doneClean && orphan && multiRunOk && dup && rerunOk
                         && statusesOk && Ledger.ReadDiag.OK.equals(diag.state()), null);
+    }
+
+    // ── T26 Ledger持柄双写 + assumed-pass 不毒化（ISS-2/ISS-10，2026-10-03 首跑实证） ──
+    private static void t26_ledgerHeldChannelAndPoison() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t26");
+        Ledger led = new Ledger(dir.resolve("ledger.jsonl"));
+        led.intent("r1", "s1");
+        led.result("r1", "s1", "PASS", Map.of());   // 同进程第二次写——open-per-write 在受限环境必挂（ISS-2）
+        led.intent("r1", "s2");
+        led.result("r1", "s2", "PASS", Map.of());
+        boolean doubleAppend = led.read().rows().size() == 4;
+        // assumed-pass SKIP 是重述不是新验，不得覆盖真实 PASS（ISS-10b 毒化防护）
+        led.intent("r1", "s1");
+        led.result("r1", "s1", "SKIP", Map.of("why", "assumed-pass(resume)"));
+        boolean noPoison = "PASS".equals(led.lastStatuses("r1").get("s1"));
+        // 真实 SKIP（无先前 PASS）仍如实呈现
+        led.intent("r1", "s3");
+        led.result("r1", "s3", "SKIP", Map.of("why", "blocked by earlier failure"));
+        boolean realSkip = "SKIP".equals(led.lastStatuses("r1").get("s3"));
+        check("T26 台账: 持柄双写/assumed-pass不毒化PASS/真实SKIP如实",
+                doubleAppend && noPoison && realSkip, null);
     }
 
     // ── T13 剪辑单校验（引用完整性，协议借鉴 oh-story-dsh） ─────────────────
