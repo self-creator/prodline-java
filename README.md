@@ -208,6 +208,13 @@ G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路
 - `gates.audioSegments` 的 `requireTag=true` 在现有 v41 命名下会 FAIL——先保持 false，产物命名升级后再打开。
 - whisper 台词比对需先离线生成转写 txt，产线不代跑。
 - 字幕能力已内置，且在 `drama-episode-voice/v1` 里是必经阶段（拼完 → SRT → 烧录 → G3）。
+- watch 陪跑/哨兵已过自检与冒烟，尚未在真实 GPU 生产 run 上完整演练过一轮。
+
+## 合规与用途声明
+
+- **第三方组件**：内核 `cordis4j-core`（`lib/` 内二进制分发）为 MIT 许可，版权与许可声明见 `THIRD-PARTY-NOTICE.md`；调度类开源项目（xxl-job 等 GPL 实现）仅借鉴设计思想，无源码级复制。
+- **双重用途能力边界**：`erase`（文字擦除）与 `wm`（水印去除）仅限处理**自有或已获授权**的素材——不得用于去除第三方作品的水印或署名；生成内容（漫剧/短剧等）须符合平台内容合规要求。
+- **托管脚本边界**：`install-watch-task.cmd` / `watch-sentinel.bat` 仅为**本机产线自用**设计（注册当前用户计划任务、不提权、不改注册表、不开网络端口）；复制到其他环境使用前应自行审查。
 
 ## 历史与特性日志
 
