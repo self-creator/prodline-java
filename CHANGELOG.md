@@ -3,6 +3,10 @@
 > 本文件承接特性与修复的历史记录（README 只保留特性与操作手册）。
 > 协议面文件，同样受自检 T20 洁净约束（零盘符、零具体项目名）。
 
+## 2026-10-05
+
+- **新增标准流 `drama-episode-refs/v1`（带参考图的 H3 原生出片链）——补上「参考图剧无法用标准流」的缺口，并让 watch 哨兵续跑重新可用**：根因实证——`drama-episode/v1` 的 gen 是 `v41.gen`，而 `V41PipelinePlugin.java:30-33` 只把 `start` 与分镜表（`V41_SB` 环境变量）交给老 Python 产线，**没有任何参考图通道**；凡需把定妆/道具/场景参考图递给 `MiniMaxH3ReferenceToVideo`（1ref 主图 / 2ref / 3ref）的剧只能自带 `workflow.stages` 走 `--allow-adhoc`，而哨兵续跑子进程 `RunRegistry.childRunCommand()` 固定拼 `run --profile X --continue`（不带 `--allow-adhoc`）⇒ 被编排守门 REJECT（实测退出码 2）⇒ **崩溃后自动续传断链**。本流把 gen 换成 `h3native.generateBatch`（支持 refMap/propRefMap/propRefMap2），项目即可用形态①声明 `flow` 告别 adhoc：实测同一 profile **不带 `--allow-adhoc`** 时 `[GUARD] ACCEPT mode=standard-flow`，`--continue` 续跑命令同样放行。设计要点：① `comfyUrl/templatePath/storyboard` 走 `@paths` 必填，其余给了通用缺省（竖屏 768×1344）；② **刻意不写死 2ref/3ref 模板路径**（`propTemplatePath/propTemplatePath3` 缺省空串）——否则单参考图项目会因缺 `@paths` 键在开工第一秒报「未绑定」；refMap 等大映射由项目经 `flow.args.gen.*` 覆盖（`StandardFlows.inject` 用 `args.putAll(patch)` 合并）。踩坑留痕：`inject()` 会把 `stages` 数组里**每一条**都注入（不只是 `required`），首版把可选门禁 g1 写进 stages 导致路径不齐的项目直接崩（`@paths.shotsDir 未绑定`）⇒ 可选阶段不得预先写进 stages，见流内 `_extendNote`。当前只保留 `creative+gen`（与迁移前 adhoc 行为等价，不新增门禁以免中途假红）。自检 121 通过 0 失败不变。（本次）
+
 ## 2026-10-04
 
 - **watch 工单模板与运行时挂单分离**：哨兵改读 `watch-plan.local.txt`（运行时挂单，git-ignored），`watch-plan.txt` 回归纯模板——挂单里的盘符/项目名（运行时数据）不再可能混入协议仓库（违反零盘符/零项目名洁净精神的隐患，趁计划任务未安装时拍板改掉）。local 文件不存在 = 空工单哨兵秒退 rc0（安全缺省）；模板头注明复制即用。多项目接入口径：工单每行一个 profile 绝对路径，哨兵按各 profile 自己的 runsDir 扫描、profileSha 匹配，互不干扰。冒烟：local 不存在/纯注释两场景 rc0 秒退。自检 121 通过 0 失败不变。（本次）

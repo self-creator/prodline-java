@@ -1,0 +1,52 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）。为什么必须有这条流：drama-episode/v1 的 gen 是 **v41.gen**，而 V41PipelinePlugin 只会把 start 与分镜表（V41_SB 环境变量）交给老 Python 产线——**没有参考图通道**（源码实证：V41PipelinePlugin.java:30-33）。凡是需要把角色定妆/道具/场景参考图递给 MiniMaxH3ReferenceToVideo 的剧（1ref 主图 / 2ref 道具·场景 / 3ref 第二场景）都接不进去，只能自带 workflow.stages 走 --allow-adhoc；而 watch 哨兵的续跑子进程固定拼 `run --profile X --continue`（不带 --allow-adhoc），崩溃后会被编排守门 REJECT（实测退出码 2）⇒ 自动续传断链。本流把 gen 换成 **h3native.generateBatch**（支持 refMap / propRefMap / propRefMap2），项目即可用形态①声明 flow，彻底告别 adhoc，哨兵续跑天然可用。",
+ "name": "drama-episode-refs",
+ "version": "v1",
+ "title": "带参考图出片标准链（H3 原生）：创意包检查→出片（refMap/propRefMap/propRefMap2）",
+ "required": [
+   "creative",
+   "gen"
+ ],
+ "extendAllow": [],
+ "stages": [
+   {
+     "id": "creative",
+     "action": "gates.requires",
+     "args": {
+       "requires": [
+         "@paths.storyboard",
+         "@paths.h3Template"
+       ]
+     },
+     "_note": "创意内容包存在性检查（风险前移，不烧卡）。缺省只查两项通用件；项目要加查（如 2ref/3ref 模板、参考图根目录）用 flow.args.creative.requires 覆盖。",
+     "waits": []
+   },
+   {
+     "id": "gen",
+     "action": "h3native.generateBatch",
+     "args": {
+       "comfyUrl": "@paths.comfyUrl",
+       "templatePath": "@paths.h3Template",
+       "storyboard": "@paths.storyboard",
+       "outputDir": "@paths.comfyOutputDir",
+       "width": 768,
+       "height": 1344,
+       "skipExisting": true,
+       "skipMinBytes": 500000,
+       "timeoutSec": 3600,
+       "pollSec": 20,
+       "requireVars": [
+         "WIDTH",
+         "HEIGHT",
+         "LENGTH"
+       ]
+     },
+     "_note": "H3 原生批量出片。必填三项 comfyUrl/templatePath/storyboard 走 @paths；其余为通用缺省（竖屏短剧 768x1344）。**刻意不在流里写死 2ref/3ref 模板路径**——propTemplatePath/propTemplatePath3 缺省为空串，单参考图项目不会因为缺 @paths 键而报『未绑定』；要用多参考图的项目在 flow.args.gen 里显式给 propTemplatePath/propTemplatePath3/refMap/propRefMap/propRefMap2/prefix/seedBase/outputDir。",
+     "waits": [
+       "stage.creative.done"
+     ]
+   }
+ ],
+ "_extendNote": "⚠ inject() 会把 stages 数组里的**每一条**都注入（不只是 required 里的）——所以可选阶段不能预先写进 stages，否则路径不齐的项目会在开工第一秒因『@paths.xxx 未绑定』崩溃（本流首版实测踩到）。要加可选门禁（如 G1 时长门禁 g1）时：把该 stage 定义补进 stages + 加进 required（必经）或让项目走形态②自带 stages 并列入 extendAllow；两条路都必须先确保项目 paths 齐备。当前只保留 creative+gen（出片最小必经链），与迁移前项目自带 adhoc 编排行为等价，不新增门禁以免中途假红。"
+}
