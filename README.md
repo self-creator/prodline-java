@@ -157,7 +157,7 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 | tomato | wordCount / pollution / chapterHook / dailyQuota / uat / knowledge / tool | 番茄平台小说门禁＋专家知识库＋诊断脚本白名单调用 |
 | scaffold | dirs / keeper | 新项目目录树＋守护三件套（`prodline init` 的实现） |
 | voice | seed / trim / synth / mix / cast / audit / seedGuard / bgm / ttsModels | 音色种子/参考音修剪/逐句合成/整轨混音等配音族（时间轴单一真相源） |
-| subtitle | build / burn | SRT 生成＋烧录（时间轴只认 timeline.json，与音轨同源） |
+| subtitle | build / burn | SRT 生成＋烧录（时间轴只认 timeline.json，与音轨同源；台词行带可选 `textEn` → 两行式中英双语块，中文上/英文下，`maxCharsEn` 默认 2×maxChars；翻译由项目侧预置，插件只读不翻） |
 | lipsync | plan / shot / batch / merge | 口型重绘（LatentSync）四步 |
 | upscale | run / srCheck / flicker / postprocess | ⚡大内存杠杆（tile 旋钮）：空放大检测/闪烁检测/超分/标准后处理串链 |
 | qc | run / identity / beast / appearance / lipsync | 成片质检门禁（规格/完整性/空槽/身份/口型/文字） |
@@ -207,7 +207,7 @@ G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路
 
 - `gates.audioSegments` 的 `requireTag=true` 在现有 v41 命名下会 FAIL——先保持 false，产物命名升级后再打开。
 - whisper 台词比对需先离线生成转写 txt，产线不代跑。
-- 字幕能力已内置，且在 `drama-episode-voice/v1` 里是必经阶段（拼完 → SRT → 烧录 → G3）。
+- 字幕能力已内置，且在 `drama-episode-voice/v1` 里是必经阶段（拼完 → SRT → 烧录 → G3）。中英双语走两行式（timeline 台词行加可选 `textEn`，项目侧预翻译、产线只读不翻），业界行序惯例：原文第一行/译文第二行。
 - watch 陪跑/哨兵已过自检与冒烟，尚未在真实 GPU 生产 run 上完整演练过一轮。
 
 ## 合规与用途声明

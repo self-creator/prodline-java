@@ -43,7 +43,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 118;   // 改断言后按输出提示同步改
+    private static final int EXPECTED_CHECKS = 120;   // 改断言后按输出提示同步改
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -1297,7 +1297,7 @@ public final class SelfTest {
         if (!requireFfmpeg("T28 字幕链路")) return;
         Path tl = dir.resolve("timeline.json");
         Files.writeString(tl, "{\"mode\":\"measured\",\"gapSec\":0.35,\"tailSec\":0.6,\"totalSec\":4.45,\"lines\":["
-                + "{\"index\":0,\"who\":\"role_a\",\"text\":\"第一句测试台词，用于校验时间轴累加。\",\"file\":\"l0.wav\",\"start\":0.5,\"end\":2.0,\"duration\":1.5},"
+                + "{\"index\":0,\"who\":\"role_a\",\"text\":\"第一句测试台词，用于校验时间轴累加。\",\"textEn\":\"First line of dialogue for timeline check.\",\"file\":\"l0.wav\",\"start\":0.5,\"end\":2.0,\"duration\":1.5},"
                 + "{\"index\":1,\"who\":\"role_b\",\"text\":\"第二句测试台词。\",\"file\":\"l1.wav\",\"start\":2.35,\"end\":3.85,\"duration\":1.5}]}");
         var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
         new prodline.plugins.SubtitlePlugin().apply(ctx);
@@ -1313,6 +1313,26 @@ public final class SelfTest {
                 && body.contains("第一句测试台词") && body.contains("第二句测试台词")
                 && body.split("\n").length > 6;   // maxChars=8 → 长句被断行，不止 2 行
         check("T28 subtitle.build: SRT 时间轴取自 timeline（与音轨同源）+ 长句断行", buildOk, "data=" + r.data() + "\n" + body);
+
+        // 双语两行式（2026-10-04）：带 textEn → 同一条目内中文行后紧跟英文行（业界惯例：原文上/译文下），
+        // 英文长句按 maxCharsEn（默认 2×maxChars）折行；不带 textEn 的行保持单语（向后兼容）
+        Path srtBi = dir.resolve("ep1_bi.srt");
+        var bi = build.run(Map.of("timeline", tl.toString(), "out", srtBi.toString(), "maxChars", 8));
+        String biBody = Files.readString(srtBi, StandardCharsets.UTF_8);
+        String[] blocks = biBody.split("\n\n");
+        boolean biOk = Capability.ActionResult.PASS.equals(bi.status()) && blocks.length >= 2
+                && blocks[0].contains("第一句测试台词，") && blocks[0].contains("First line")
+                && blocks[0].indexOf("First line") > blocks[0].indexOf("第一句测试台词，")
+                && blocks[0].contains("check.")            // 42 字符英文 > 默认 maxCharsEn=16 → 被折成多行
+                && !blocks[1].contains("First");           // 条目 2 无 textEn → 单语
+        check("T28 subtitle.build: textEn→两行式双语块（中文上/英文下+英文折行），无 textEn 保持单语", biOk, biBody);
+
+        // maxCharsEn 显式传参覆盖默认：给足宽度 → 英文整句不折行
+        Path srtWide = dir.resolve("ep1_wide.srt");
+        build.run(Map.of("timeline", tl.toString(), "out", srtWide.toString(), "maxChars", 8, "maxCharsEn", 100));
+        String wideBody = Files.readString(srtWide, StandardCharsets.UTF_8);
+        boolean wideOk = wideBody.contains("First line of dialogue for timeline check.");
+        check("T28 subtitle.build: maxCharsEn 显式覆盖默认（宽度足够 → 英文整句不折行）", wideOk, wideBody);
 
         // 对齐守卫：整轨 1.5s vs 字幕末条 3.85s → 差 2.35s；requireAlign=false 留痕放行 / true 直接 FAIL
         Path track = dir.resolve("track.wav");

@@ -25,6 +25,10 @@ import java.util.Map;
  *       "字幕与声音错开"必须当场红，不许带病出片。</li>
  *   <li>烧录走 ffmpeg subtitles 滤镜；Windows 路径的 {@code :} {@code \\} {@code '}
  *       必须转义（滤镜参数分隔符冲突，实测踩过）。</li>
+ *   <li><b>中英双语（2026-10-04）</b>：timeline/lines 的台词行带可选 {@code textEn}
+ *       → SRT 输出两行式双语块（中文第一行、英文第二行，一次烧录）。无 {@code textEn}
+ *       与旧行为完全一致（向后兼容）。英文行宽 {@code maxCharsEn} 默认 {@code 2×maxChars}
+ *       （同字号下英文占宽约为中文两倍）。翻译文本由项目侧预置——本插件只读不翻（配置外置）。</li>
  * </ul>
  */
 /** 配置外置原则：本插件不含任何角色名/口音/方言——字幕文本与时间轴全部来自 timeline.json。 */
@@ -38,7 +42,8 @@ public final class SubtitlePlugin implements Capability {
     }
 
     // ── subtitle.build ──
-    // args: { timeline, out, maxChars?(18), minSec?(0.8), audio?, toleranceSec?(0.5), requireAlign?(false) }
+    // args: { timeline, out, maxChars?(18), maxCharsEn?(2×maxChars), minSec?(0.8), audio?, toleranceSec?(0.5), requireAlign?(false) }
+    // 双语：timeline/lines 的台词行带可选 textEn → 两行式双语块（中文上/英文下）；翻译由项目侧预置，本插件只读不翻。
     // 无 timeline 时回退：{ lines, audioDir, audioPrefix("line_"), audioSuffix(".wav"), ffmpeg, gapSec, baseSec }
     public static Capability.ActionResult build(Map<String, Object> args) throws Exception {
         String outS = Json.str(args, "out");
@@ -67,6 +72,7 @@ public final class SubtitlePlugin implements Capability {
                 r.put("start", VoicePlugin.num(m.get("start"), 0.0));
                 r.put("end", VoicePlugin.num(m.get("end"), 0.0));
                 r.put("text", String.valueOf(m.get("text")));
+                putEn(r, m.get("textEn"));
                 rows.add(r);
             }
             tlTailSec = VoicePlugin.num(doc.get("tailSec"), 0.0);
@@ -93,6 +99,7 @@ public final class SubtitlePlugin implements Capability {
                 r.put("start", cursor);
                 r.put("end", cursor + dur);
                 r.put("text", String.valueOf(m.get("text")));
+                putEn(r, m.get("textEn"));
                 rows.add(r);
                 cursor = cursor + dur + gap;
             }
@@ -106,14 +113,20 @@ public final class SubtitlePlugin implements Capability {
 
         StringBuilder srt = new StringBuilder();
         double lastEnd = 0;
+        int maxCharsEn = (int) Json.longOr(args, "maxCharsEn", maxChars * 2);
         for (int i = 0; i < rows.size(); i++) {
             Map<String, Object> r = rows.get(i);
             double s = VoicePlugin.num(r.get("start"), 0.0);
             double e = Math.max(VoicePlugin.num(r.get("end"), 0.0), s + minSec);
             lastEnd = Math.max(lastEnd, e);
+            String en = (String) r.get("textEn");
             srt.append(i + 1).append('\n')
                .append(ts(s)).append(" --> ").append(ts(e)).append('\n')
-               .append(wrap(String.valueOf(r.get("text")), maxChars)).append("\n\n");
+               .append(wrap(String.valueOf(r.get("text")), maxChars));
+            if (en != null && !en.isBlank()) {
+                srt.append('\n').append(wrap(en, maxCharsEn));
+            }
+            srt.append("\n\n");
         }
         Path out = Path.of(outS);
         if (out.getParent() != null) Files.createDirectories(out.getParent());
@@ -201,6 +214,14 @@ public final class SubtitlePlugin implements Capability {
     private static String escStyle(String s) { return s.replace("'", "\\'"); }
 
     // ── helpers ──
+
+    /** 双语：textEn 缺失/空白时不放入行数据（旧行为完全一致）；非空白则 trim 后收录。 */
+    private static void putEn(Map<String, Object> row, Object textEn) {
+        if (textEn == null) return;
+        String en = String.valueOf(textEn).trim();
+        if (!en.isEmpty()) row.put("textEn", en);
+    }
+
     public static String ts(double sec) {
         if (sec < 0) sec = 0;
         long ms = Math.round(sec * 1000.0);
