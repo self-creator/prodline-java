@@ -34,6 +34,28 @@ public final class EditPlugin implements Capability {
     @Override public void apply(CapabilityContext ctx) {
         ctx.registerAction("edit.validateEdl", EditPlugin::validateEdl);
         ctx.registerAction("edit.assemble", EditPlugin::assemble);
+        // 2026-10-04 全量搬迁补齐：从队列生成 shots 清单（质检的身份/台词真值源）
+        ctx.registerAction("edit.manifest", EditPlugin::manifest);
+    }
+
+    // ── edit.manifest：从队列生成 shots 清单 ──────────────────────────────
+    // 身份门与台词门都要拿它当真值源——没有清单，门禁只能靠文件名猜，猜错就是假 PASS。
+    // args: { python, pluginsDir, projectRoot?, queue, out?, timeoutSec? }
+    public static Capability.ActionResult manifest(Map<String, Object> args) {
+        Map<String, Object> d = new LinkedHashMap<>();
+        String q = Json.strOr(args, "queue", null);
+        if (q == null || q.isEmpty()) {
+            d.put("why", "edit.manifest 需要 queue（队列 JSON）——清单是质检的真值源，不能靠猜");
+            return Capability.ActionResult.fail(d);
+        }
+        if (!Files.isRegularFile(Path.of(q))) {
+            d.put("why", "找不到队列 JSON：" + q);
+            return Capability.ActionResult.fail(d);
+        }
+        return ScriptBridge.run(args, "_mk_manifest.py", new String[][]{
+                {"queue", "--queue", "s"},
+                {"out", "--out", "s"},
+        }, 900, "清单生成失败");
     }
 
     // ── EDL 解析与校验 ──────────────────────────────────────────────────────

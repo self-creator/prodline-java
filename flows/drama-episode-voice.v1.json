@@ -1,0 +1,290 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧）：GSV 音色 + 字幕对齐路线。与 drama-episode.v1（EdgeTTS 混音、无字幕）并列——一条流=一种生产路线，项目用 flow.name 选。2026-10-04 立：起因是标准编排里根本没有字幕环节（剪辑单长期只能手写『字幕: 待烧录』），音色与字幕一直靠项目侧临时脚本补，不属于系统。角色与口音一律由项目侧 voiceMap/音色设计表驱动，本流不含任何角色或方言。",
+ "name": "drama-episode-voice",
+ "version": "v1",
+ "title": "单集正片标准链（音色版）：创意包检查→G0→出片→时长门禁→参考图台账→逐句合成→整轨混音→音频门禁→拼接→字幕生成→字幕烧录→成片门禁→归档",
+ "required": [
+   "creative",
+   "g0",
+   "gen",
+   "g1",
+   "voice_synth",
+   "voice_mix",
+   "g2",
+   "final",
+   "subtitle_build",
+   "subtitle_burn",
+   "g3"
+ ],
+ "extendAllow": [
+   "g4",
+   "archive",
+   "archive_audio"
+ ],
+ "stages": [
+   {
+     "id": "creative",
+     "action": "gates.requires",
+     "args": {
+       "requires": [
+         "@paths.storyboard",
+         "@paths.charCardDir",
+         "@paths.sceneLibDir",
+         "@paths.dialogue",
+         "@paths.voiceMap"
+       ]
+     },
+     "_note": "音色路线额外要求台词表与音色表就位（缺一即列缺失清单，不进 gen）",
+     "waits": []
+   },
+   {
+     "id": "g0",
+     "action": "gates.storyboard",
+     "args": {
+       "storyboard": "@paths.storyboard",
+       "charsDir": "@paths.charCardDir",
+       "scenesDir": "@paths.sceneLibDir",
+       "requireVisualBasis": true
+     },
+     "waits": [
+       "stage.creative.done"
+     ]
+   },
+   {
+     "id": "gen",
+     "action": "v41.gen",
+     "args": {
+       "start": 1
+     },
+     "waits": [
+       "stage.g0.done"
+     ]
+   },
+   {
+     "id": "g1",
+     "action": "gates.shotDurations",
+     "args": {
+       "shotsDir": "@paths.shotsDir",
+       "shotsPrefix": "@paths.shotPrefix",
+       "shotsSuffix": "@paths.shotSuffix",
+       "storyboard": "@paths.storyboard",
+       "fps": 16
+     },
+     "waits": [
+       "stage.gen.done"
+     ]
+   },
+   {
+     "id": "g4",
+     "action": "gates.referenceGraph",
+     "args": {
+       "storyboard": "@paths.storyboard",
+       "edl": "@paths.edl"
+     },
+     "_note": "参考图—分镜一致性台账（告警型：记 limitation，不阻断）",
+     "waits": [
+       "stage.g1.done"
+     ]
+   },
+   {
+     "id": "voice_synth",
+     "action": "voice.synth",
+     "args": {
+       "apiUrl": "@paths.gsvUrl",
+       "lines": "@paths.dialogue",
+       "voiceMap": "@paths.voiceMap",
+       "outDir": "@paths.voiceOutDir",
+       "ffmpeg": "@paths.ffmpeg",
+       "mode": "measured",
+       "gapSec": 0.35,
+       "tailSec": 0.6,
+       "sampleSteps": 48,
+       "timelineOut": "@paths.timeline"
+     },
+     "_note": "逐句合成 + 实测时长累加 → timeline.json（音轨与字幕的唯一时间轴真相源；台词表里的 at 只是估算值，不采信）",
+     "waits": [
+       "stage.g4.done"
+     ]
+   },
+   {
+     "id": "voice_mix",
+     "action": "voice.mix",
+     "args": {
+       "timeline": "@paths.timeline",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.mixedAudio",
+       "sampleRate": 32000
+     },
+     "_note": "按 timeline 的 start 逐句 adelay 混成整轨——与字幕同源，杜绝『字幕对不上声音』",
+     "waits": [
+       "stage.voice_synth.done"
+     ]
+   },
+   {
+     "id": "lipsync_plan",
+     "action": "lipsync.plan",
+     "args": {
+       "timeline": "@paths.timeline",
+       "lineAudioDir": "@paths.voiceOutDir",
+       "outDir": "@paths.lipsyncAudioDir",
+       "listOut": "@paths.lipsyncList",
+       "videoPattern": "@paths.videoPattern",
+       "ffmpeg": "@paths.ffmpeg",
+       "gapSec": 0.35,
+       "leadSec": 0.3
+     },
+     "_note": "按时间轴切出每镜驱动音频（与音轨/字幕同源）+ 出口型清单。镜→句映射 shotMap 由项目侧 flow.args 提供（系统不替项目猜哪句属于哪镜）",
+     "optional": true,
+     "waits": [
+       "stage.voice_mix.done"
+     ]
+   },
+   {
+     "id": "lipsync_batch",
+     "action": "lipsync.batch",
+     "args": {
+       "list": "@paths.lipsyncList",
+       "python": "@paths.lipsyncPython",
+       "pluginsDir": "@paths.lipsyncPluginsDir",
+       "projectRoot": "@paths.projectRoot",
+       "outdir": "@paths.lipsyncOutDir",
+       "model": "1.6",
+       "steps": 20,
+       "guidanceScale": 1.5
+     },
+     "_note": "逐镜口型重绘（GPU）。口型必须发生在拼接之前——素材里人物何时张嘴由生成时决定，挪配音位置治不了，只能按音频重画嘴部",
+     "optional": true,
+     "waits": [
+       "stage.lipsync_plan.done"
+     ]
+   },
+   {
+     "id": "lipsync_merge",
+     "action": "lipsync.merge",
+     "args": {
+       "lipsyncOut": "@paths.lipsyncOutDir",
+       "sourcePattern": "@paths.videoPattern",
+       "outDir": "@paths.lipsyncMergedDir",
+       "shots": []
+     },
+     "_note": "口型产物 + 未处理镜头合并成完整镜头集（无台词镜原样复制），输出沿用源素材文件名——拼接侧只需把 shotsDir 指过来",
+     "optional": true,
+     "waits": [
+       "stage.lipsync_batch.done"
+     ]
+   },
+   {
+     "id": "g2",
+     "action": "gates.audioSegments",
+     "args": {
+       "audioDir": "@paths.voiceOutDir",
+       "segments": [
+         {
+           "prefix": "line_",
+           "suffix": ".wav"
+         }
+       ],
+       "expectedCount": 0,
+       "freshMinutes": 720,
+       "requireTag": false
+     },
+     "_note": "逐句音频门禁：数量/新鲜度；expectedCount 由项目 flow.args 覆盖（0=只查存在与新鲜度）",
+     "waits": [
+       "stage.voice_mix.done"
+     ]
+   },
+   {
+     "id": "final",
+     "action": "edit.assemble",
+     "args": {
+       "edl": "@paths.edl",
+       "clipsDir": "@paths.lipsyncMergedDir",
+       "clipPrefix": "@paths.shotPrefix",
+       "clipSuffix": "@paths.shotSuffix",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.expectedFinal"
+     },
+     "waits": [
+       "stage.g2.done"
+     ]
+   },
+   {
+     "id": "subtitle_build",
+     "action": "subtitle.build",
+     "args": {
+       "timeline": "@paths.timeline",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.srt",
+       "maxChars": 18,
+       "minSec": 0.8,
+       "toleranceSec": 0.5,
+       "requireAlign": true
+     },
+     "_note": "字幕时间轴只读 timeline（与音轨同源）；requireAlign=true——字幕末条与整轨差超容差直接 FAIL，不许带病出片",
+     "waits": [
+       "stage.final.done"
+     ]
+   },
+   {
+     "id": "subtitle_burn",
+     "action": "subtitle.burn",
+     "args": {
+       "video": "@paths.expectedFinal",
+       "srt": "@paths.srt",
+       "ffmpeg": "@paths.ffmpeg",
+       "out": "@paths.subtitledFinal",
+       "fontName": "Microsoft YaHei",
+       "fontSize": 20,
+       "marginV": 60
+     },
+     "waits": [
+       "stage.subtitle_build.done"
+     ]
+   },
+   {
+     "id": "g3",
+     "action": "gates.final",
+     "args": {
+       "video": "@paths.subtitledFinal",
+       "audio": "@paths.mixedAudio",
+       "ffmpeg": "@paths.ffmpeg",
+       "toleranceSec": 0.5,
+       "expectResolution": "@paths.expectResolution",
+       "storyboard": "@paths.storyboard",
+       "charRefsDir": "@paths.charRefsDir",
+       "requireWhisper": false
+     },
+     "_note": "成片门禁检查带字幕成片（交付物就是它），音画差 ≤0.5s",
+     "waits": [
+       "stage.subtitle_burn.done"
+     ]
+   },
+   {
+     "id": "archive",
+     "action": "archive.copy",
+     "args": {
+       "from": "@paths.subtitledFinal",
+       "toDir": "@paths.finalOutDir",
+       "name": "@paths.archiveVideoName"
+     },
+     "waits": [
+       "stage.g3.done"
+     ]
+   },
+   {
+     "id": "archive_audio",
+     "action": "archive.copy",
+     "args": {
+       "from": "@paths.mixedAudio",
+       "toDir": "@paths.audioOutDir",
+       "name": "@paths.archiveAudioName"
+     },
+     "waits": [
+       "stage.archive.done"
+     ]
+   }
+ ]
+}

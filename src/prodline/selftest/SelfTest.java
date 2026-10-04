@@ -59,6 +59,21 @@ public final class SelfTest {
             t23_standardFlowGuard();
             t24_execExpectGlobMin();
             t25_h3nativeGenerate();
+            t27_voiceSynthAndMix();
+            t28_subtitleBuildAndBurn();
+            t29_voiceSubtitleFlowCoverage();
+            t30_durationParseAndConfigExternal();
+            t31_lipsyncPlanShotBatch();
+            t32_upscaleQualityChain();
+            t33_qcGate();
+            t34_eraseAndWatermark();
+            t35_refsAndDramaExt();
+            t36_bootstrapAndInfraOps();
+            t37_queueAndFlowRun();
+            t38_voiceExtras();
+            t39_stageGatesCoverage();
+            t40_deliverCompliance();
+            t41_migrationCoverage();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -944,6 +959,448 @@ public final class SelfTest {
                 passOk && failOk, "pass=" + passOk + " fail=" + failOk + " okData=" + ok.data());
     }
 
+    // ── T27 配音链路（mock GSV api_v2；时间轴真相源 = 实测时长累加）────────────
+    @SuppressWarnings("unchecked")
+    private static void t27_voiceSynthAndMix() throws Exception {
+        // ffmpeg 路径由 build 脚本以 -Dprodline.ffmpeg 注入（src/ 内零盘符：T20 洁净哨兵）
+        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        if (!Files.isRegularFile(Path.of(ffmpeg)) && !"ffmpeg".equals(ffmpeg)) {
+            check("T27 voice: ffmpeg 就位", false, "找不到 " + ffmpeg + "（配音链路依赖它测时长）");
+            return;
+        }
+        com.sun.net.httpserver.HttpServer srv =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        final boolean[] failMode = {false};
+        srv.createContext("/tts", ex -> {
+            byte[] resp;
+            int code;
+            if (failMode[0]) { resp = "{\"code\":400,\"msg\":\"boom\"}".getBytes(StandardCharsets.UTF_8); code = 500; }
+            else { resp = prodline.plugins.VoicePlugin.silentWav(1.5, 16000); code = 200; }
+            ex.sendResponseHeaders(code, resp.length);
+            ex.getResponseBody().write(resp);
+            ex.close();
+        });
+        srv.start();
+        String api = "http://127.0.0.1:" + srv.getAddress().getPort();
+
+        Path dir = Files.createTempDirectory("prodline-t27");
+        Path lines = dir.resolve("lines.json");
+        Files.writeString(lines, "[{\"who\":\"role_a\",\"text\":\"第一句测试台词，用于校验时间轴累加。\",\"at\":0.5},"
+                + "{\"who\":\"role_b\",\"text\":\"第二句测试台词。\",\"at\":5.0}]");
+        // 参考音造真文件（前置校验用：不存在就 FAIL，不浪费 GPU）
+        Path ref = dir.resolve("ref.wav");
+        Files.write(ref, prodline.plugins.VoicePlugin.silentWav(4.0, 16000));
+        Path vmap = dir.resolve("voice_map.json");
+        Files.writeString(vmap, "{\"engine\":\"gpt-sovits\",\"role_a\":{\"ref_audio\":" + Json.write(ref.toString())
+                + ",\"prompt_text\":\"参考音对应的文本\"},\"role_b\":{\"ref_audio\":"
+                + Json.write(ref.toString()) + ",\"prompt_text\":\"参考音对应的文本\"}}");
+        Path outDir = dir.resolve("_audio");
+        Path tl = dir.resolve("timeline.json");
+
+        var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
+        new prodline.plugins.VoicePlugin().apply(ctx);
+        Capability.Action synth = ctx.actions().get("voice.synth");
+        if (synth == null) { srv.stop(0); check("T27 voice.synth 注册可用", false, "未注册"); return; }
+
+        var ok = synth.run(Map.of("apiUrl", api, "lines", lines.toString(), "voiceMap", vmap.toString(),
+                "outDir", outDir.toString(), "ffmpeg", ffmpeg, "gapSec", 0.35, "tailSec", 0.6,
+                "timelineOut", tl.toString()));
+
+        Map<String, Object> doc = Json.parseObj(Files.readString(tl, StandardCharsets.UTF_8));
+        List<Object> tlLines = (List<Object>) doc.get("lines");
+        Map<String, Object> l0 = (Map<String, Object>) tlLines.get(0);
+        Map<String, Object> l1 = (Map<String, Object>) tlLines.get(1);
+        // measured：首句起点取 at=0.5，时长实测 1.5 → end=2.0；次句起点=2.0+0.35=2.35
+        boolean pass = Capability.ActionResult.PASS.equals(ok.status())
+                && tlLines.size() == 2
+                && Math.abs(prodline.plugins.VoicePlugin.num(l0.get("start"), -1) - 0.5) < 0.01
+                && Math.abs(prodline.plugins.VoicePlugin.num(l0.get("end"), -1) - 2.0) < 0.05
+                && Math.abs(prodline.plugins.VoicePlugin.num(l1.get("start"), -1) - 2.35) < 0.05
+                && Math.abs(prodline.plugins.VoicePlugin.num(doc.get("totalSec"), -1) - (3.85 + 0.6)) < 0.05
+                && Files.isRegularFile(outDir.resolve("line_00.wav"))
+                && Files.isRegularFile(outDir.resolve("line_01.wav"));
+        check("T27 voice.synth: 逐句合成+实测时长累加→timeline（音轨/字幕同源）", pass, "data=" + ok.data());
+
+        // 失败路径 ①：GSV 500 → FAIL（fail-closed，不白等）
+        failMode[0] = true;
+        var bad1 = synth.run(Map.of("apiUrl", api, "lines", lines.toString(), "voiceMap", vmap.toString(),
+                "outDir", dir.resolve("_audio_bad").toString(), "ffmpeg", ffmpeg, "timelineOut", dir.resolve("tl_bad.json").toString()));
+        failMode[0] = false;
+        // 失败路径 ②：角色没配音色 / 参考音缺失 → 合成前就 FAIL
+        Path vmapBad = dir.resolve("voice_map_bad.json");
+        Files.writeString(vmapBad, "{\"role_a\":{\"ref_audio\":" + Json.write(dir.resolve("nope-missing.wav").toString())
+                + ",\"prompt_text\":\"x\"}}");
+        var bad2 = synth.run(Map.of("apiUrl", api, "lines", lines.toString(), "voiceMap", vmapBad.toString(),
+                "outDir", dir.resolve("_audio_bad2").toString(), "ffmpeg", ffmpeg, "timelineOut", dir.resolve("tl_bad2.json").toString()));
+        check("T27 voice.synth: 服务500→FAIL / 音色表不全→FAIL（不浪费GPU）",
+                Capability.ActionResult.FAIL.equals(bad1.status()) && Capability.ActionResult.FAIL.equals(bad2.status()),
+                "b1=" + bad1.status() + " b2=" + bad2.status());
+
+        // voice.mix 命令结构（自检零子进程：只验 adelay/amix/atrim 是否按 timeline 生成）
+        List<String> mixCmd = prodline.plugins.VoicePlugin.mixCommand(ffmpeg,
+                List.of(outDir.resolve("line_00.wav").toString(), outDir.resolve("line_01.wav").toString()),
+                List.of(500L, 2350L), 4.45, dir.resolve("track.wav"), 32000);
+        String joined = String.join(" ", mixCmd);
+        boolean mixOk = joined.contains("adelay=500|500") && joined.contains("adelay=2350|2350")
+                && joined.contains("amix=inputs=2") && joined.contains("atrim=0:4.450");
+        check("T27 voice.mix: 按 timeline 生成 adelay/amix/atrim（时间轴不被重算）", mixOk, joined);
+        // declared 模式重叠检测：实测 1.5s 撑破 0.6s 间隔 → 开 requireNoOverlap 即 FAIL
+        Path lines2 = dir.resolve("lines_close.json");
+        Files.writeString(lines2, "[{\"who\":\"role_a\",\"text\":\"甲。\",\"at\":0.5},{\"who\":\"role_a\",\"text\":\"乙。\",\"at\":1.1}]");
+        var ov1 = synth.run(Map.of("apiUrl", api, "lines", lines2.toString(), "voiceMap", vmap.toString(),
+                "outDir", dir.resolve("_audio_ov").toString(), "ffmpeg", ffmpeg, "mode", "declared",
+                "timelineOut", dir.resolve("tl_ov.json").toString()));
+        var ov2 = synth.run(Map.of("apiUrl", api, "lines", lines2.toString(), "voiceMap", vmap.toString(),
+                "outDir", dir.resolve("_audio_ov2").toString(), "ffmpeg", ffmpeg, "mode", "declared",
+                "requireNoOverlap", true, "timelineOut", dir.resolve("tl_ov2.json").toString()));
+        check("T27 voice.synth: declared 实测撑破 at 间隔 → 重叠告警/开闸FAIL",
+                Capability.ActionResult.PASS.equals(ov1.status()) && ov1.data().containsKey("warns")
+                        && Capability.ActionResult.FAIL.equals(ov2.status()),
+                "soft=" + ov1.status() + ov1.data().get("warns") + " hard=" + ov2.status() + ov2.data());
+
+        // pushOverlap：前一句没说完就把后一句顺延（保序不重叠），顺延留痕
+        var ov3 = synth.run(Map.of("apiUrl", api, "lines", lines2.toString(), "voiceMap", vmap.toString(),
+                "outDir", dir.resolve("_audio_ov3").toString(), "ffmpeg", ffmpeg, "mode", "declared",
+                "pushOverlap", true, "gapSec", 0.35,
+                "timelineOut", dir.resolve("tl_ov3.json").toString()));
+        Map<String, Object> ov3Doc = Json.parseObj(Files.readString(dir.resolve("tl_ov3.json"), StandardCharsets.UTF_8));
+        Map<String, Object> ov3l1 = (Map<String, Object>) ((List<Object>) ov3Doc.get("lines")).get(1);
+        boolean pushOk = Capability.ActionResult.PASS.equals(ov3.status())
+                && Math.abs(prodline.plugins.VoicePlugin.num(ov3l1.get("start"), -1) - 2.35) < 0.05
+                && String.valueOf(ov3Doc.get("warns")).contains("顺延");
+        check("T27 voice.synth: pushOverlap 顺延防重叠 + 顺延留痕入 timeline", pushOk,
+                "start=" + ov3l1.get("start") + " warns=" + ov3Doc.get("warns"));
+
+        // 音色表双形态兼容：扁平小表 / audio-voice 回写的 engines.gpt-sovits.cast 标准表
+        Path nested = dir.resolve("voice_map_nested.json");
+        Files.writeString(nested, "{\"engines\":{\"gpt-sovits\":{\"cast\":{\"role_a\":{\"ref_audio\":"
+                + Json.write(ref.toString()) + ",\"prompt_text\":\"p\"}}}}}");
+        boolean vmOk = prodline.plugins.VoicePlugin.loadVoiceMap(vmap).containsKey("role_a")
+                && prodline.plugins.VoicePlugin.loadVoiceMap(nested).containsKey("role_a");
+        check("T27 voice: 音色表双形态兼容（扁平 / engines.gpt-sovits.cast）", vmOk, null);
+        srv.stop(0);
+    }
+
+    // ── T28 字幕（SRT 生成 + 对齐守卫 + 烧录转义）────────────────────────────
+    private static void t28_subtitleBuildAndBurn() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t28");
+        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        Path tl = dir.resolve("timeline.json");
+        Files.writeString(tl, "{\"mode\":\"measured\",\"gapSec\":0.35,\"tailSec\":0.6,\"totalSec\":4.45,\"lines\":["
+                + "{\"index\":0,\"who\":\"role_a\",\"text\":\"第一句测试台词，用于校验时间轴累加。\",\"file\":\"l0.wav\",\"start\":0.5,\"end\":2.0,\"duration\":1.5},"
+                + "{\"index\":1,\"who\":\"role_b\",\"text\":\"第二句测试台词。\",\"file\":\"l1.wav\",\"start\":2.35,\"end\":3.85,\"duration\":1.5}]}");
+        var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
+        new prodline.plugins.SubtitlePlugin().apply(ctx);
+        Capability.Action build = ctx.actions().get("subtitle.build");
+        if (build == null) { check("T28 subtitle.build 注册可用", false, "未注册"); return; }
+
+        Path srt = dir.resolve("ep1.srt");
+        var r = build.run(Map.of("timeline", tl.toString(), "out", srt.toString(), "maxChars", 8));
+        String body = Files.readString(srt, StandardCharsets.UTF_8);
+        boolean buildOk = Capability.ActionResult.PASS.equals(r.status())
+                && body.contains("00:00:00,500 --> 00:00:02,000")
+                && body.contains("00:00:02,350 --> 00:00:03,850")
+                && body.contains("第一句测试台词") && body.contains("第二句测试台词")
+                && body.split("\n").length > 6;   // maxChars=8 → 长句被断行，不止 2 行
+        check("T28 subtitle.build: SRT 时间轴取自 timeline（与音轨同源）+ 长句断行", buildOk, "data=" + r.data() + "\n" + body);
+
+        // 对齐守卫：整轨 1.5s vs 字幕末条 3.85s → 差 2.35s；requireAlign=false 留痕放行 / true 直接 FAIL
+        Path track = dir.resolve("track.wav");
+        Files.write(track, prodline.plugins.VoicePlugin.silentWav(1.5, 16000));
+        var warn = build.run(Map.of("timeline", tl.toString(), "out", dir.resolve("ep1_warn.srt").toString(),
+                "audio", track.toString(), "ffmpeg", ffmpeg, "toleranceSec", 0.5));
+        var hard = build.run(Map.of("timeline", tl.toString(), "out", dir.resolve("ep1_fail.srt").toString(),
+                "audio", track.toString(), "ffmpeg", ffmpeg, "toleranceSec", 0.5, "requireAlign", true));
+        check("T28 subtitle.build: 字幕/音轨错位 → 未开闸留痕WARN、开 requireAlign 直接FAIL",
+                Capability.ActionResult.PASS.equals(warn.status()) && warn.data().containsKey("warn")
+                        && Capability.ActionResult.FAIL.equals(hard.status()),
+                "warn=" + warn.status() + warn.data() + " hard=" + hard.status());
+
+        // 烧录转义：Windows 盘符冒号 + 中文路径必须转义，否则滤镜解析崩
+        // （盘符不写字面量——运行时取当前盘根，既验证转义又守住 src/ 零盘符）
+        String root = Path.of("").toAbsolutePath().getRoot().toString();   // 运行时取当前盘根
+        List<String> cmd = prodline.plugins.SubtitlePlugin.burnCommand("ffmpeg",
+                Path.of(root + "proj/成片/in.mp4"), Path.of(root + "proj/成片/ep1.srt"),
+                Path.of(root + "proj/成片/out.mp4"), "Microsoft YaHei", 20, 60, 2, "veryfast", "19");
+        String vf = cmd.get(cmd.indexOf("-vf") + 1);
+        String expect = root.replace("\\", "/") + "proj/成片/ep1.srt";
+        expect = expect.replace(":", "\\:");
+        boolean escOk = vf.contains(expect) && vf.contains("FontName=Microsoft YaHei") && vf.contains("Alignment=2");
+        check("T28 subtitle.burn: 滤镜路径转义(盘符冒号)+字体样式注入", escOk, vf);
+    }
+
+    // ── T29 音色/字幕对齐已被标准编排覆盖（2026-10-04 立）────────────────────
+    // 起因：EP1 vB「字幕对不上」——标准流里根本没有字幕环节（剪辑单长期写「字幕: 待烧录」），
+    // 音色与字幕一直靠项目侧手搓脚本补，不在系统里。此哨兵防止有人把这两个阶段删掉后悄悄退回去。
+    @SuppressWarnings("unchecked")
+    private static void t29_voiceSubtitleFlowCoverage() {
+        var flows = prodline.workflow.StandardFlows.dir();
+        var opt = prodline.workflow.StandardFlows.find(flows, "drama-episode-voice", "v1");
+        if (opt.isEmpty()) {
+            check("T29 标准流 drama-episode-voice/v1 存在（音色+字幕路线）", false, "未找到 dir=" + flows);
+            return;
+        }
+        var tpl = opt.get();
+        Map<String, String> byId = new java.util.LinkedHashMap<>();
+        Map<String, Map<String, Object>> argsById = new java.util.LinkedHashMap<>();
+        for (Object o : tpl.stages()) {
+            Map<String, Object> m = (Map<String, Object>) o;
+            byId.put(Json.str(m, "id"), Json.str(m, "action"));
+            argsById.put(Json.str(m, "id"), m.get("args") instanceof Map<?, ?> a ? (Map<String, Object>) a : Map.of());
+        }
+        boolean present = "voice.synth".equals(byId.get("voice_synth"))
+                && "voice.mix".equals(byId.get("voice_mix"))
+                && "subtitle.build".equals(byId.get("subtitle_build"))
+                && "subtitle.burn".equals(byId.get("subtitle_burn"))
+                && tpl.required().containsAll(java.util.List.of("voice_synth", "voice_mix", "subtitle_build", "subtitle_burn"));
+        check("T29 标准编排必含音色与字幕四阶段（且为必经）", present, "stages=" + byId + " required=" + tpl.required());
+
+        // 时间轴真相源：字幕必须读 timeline，且音轨由 voice.mix 消费同一份
+        String tlSub = Json.strOr(argsById.get("subtitle_build"), "timeline", "");
+        String tlMix = Json.strOr(argsById.get("voice_mix"), "timeline", "");
+        String tlSyn = Json.strOr(argsById.get("voice_synth"), "timelineOut", "");
+        boolean sameSource = !tlSub.isEmpty() && tlSub.equals(tlMix) && tlMix.equals(tlSyn);
+        check("T29 音轨与字幕同源（synth→timeline→mix/build 同一份）", sameSource,
+                "synth=" + tlSyn + " mix=" + tlMix + " build=" + tlSub);
+
+        // 对齐守卫默认开闸（不许带病出片）
+        boolean requireAlign = Json.boolOr(argsById.get("subtitle_build"), "requireAlign", false);
+        check("T29 字幕/音轨对齐守卫默认开闸（requireAlign）", requireAlign,
+                String.valueOf(argsById.get("subtitle_build")));
+
+        // 结构自洽（新增阶段不得破坏 R1–R6）
+        java.util.Set<String> known = new java.util.LinkedHashSet<>(byId.values());
+        var self = prodline.workflow.StandardFlows.lint(tpl, null, known, java.util.Set.of());
+        check("T29 flow.lint: 音色/字幕标准流结构自洽 PASS", Capability.ActionResult.PASS.equals(self.status()),
+                String.valueOf(self.data().get("issues")));
+    }
+
+    // ── T30 时长解析回归 + 角色/方言外置哨兵 ────────────────────────────────
+    private static void t30_durationParseAndConfigExternal() throws Exception {
+        // ① durationSec 分钟位：00:01:05.00 必须=65s（曾漏乘 60 → 算成 6s，导致成片时长全错、
+        //   G3 音画对齐与字幕对齐守卫都在拿错数判定）
+        Path dir = Files.createTempDirectory("prodline-t30");
+        Path w = dir.resolve("long.wav");
+        Files.write(w, prodline.plugins.VoicePlugin.silentWav(65.0, 8000));
+        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        double d = prodline.util.Proc.durationSec(ffmpeg, w);
+        check("T30 Proc.durationSec: 分钟位×60（00:01:05 → 65s，曾漏乘得 6s）",
+                Math.abs(d - 65.0) < 0.3, "got=" + d);
+
+        // ①b 分辨率解析：不得把 codec tag(0x31637661) 当成尺寸，必须取到真实 WxH
+        Path vid = dir.resolve("probe.mp4");
+        java.util.List<String> mk = java.util.List.of(ffmpeg, "-y", "-f", "lavfi", "-i",
+                "color=c=black:s=768x1344:d=1:r=24", "-c:v", "libx264", "-preset", "ultrafast", vid.toString());
+        if (prodline.util.Proc.run(mk, null, null, 120).code() == 0 && Files.exists(vid)) {
+            String res = prodline.util.Proc.videoResolution(ffmpeg, vid);
+            check("T30 Proc.videoResolution: 取真实分辨率（非 codec tag 0x…）",
+                    "768x1344".equals(res), "got=" + res);
+        } else {
+            check("T30 Proc.videoResolution: 取真实分辨率（非 codec tag 0x…）", false, "造测试视频失败");
+        }
+
+        // ② 配置外置：系统侧（src/ + flows/）不得内嵌任何方言/口音——音色属项目侧数据
+        List<String> hits = new ArrayList<>();
+        for (String[] pair : new String[][]{{"src", ".java"}, {"flows", ".json"}}) {
+            if (!Files.isDirectory(Path.of(pair[0]))) continue;
+            try (java.util.stream.Stream<Path> walk = Files.walk(Path.of(pair[0]))) {
+                walk.filter(f -> f.toString().endsWith(pair[1])).forEach(f -> {
+                    try {
+                        String t = Files.readString(f);
+                        // 拆串防自引用（同 T20）：词表本身不得算作"内嵌方言"
+                        for (String dia : new String[]{"山" + "西", "广" + "东", "四" + "川", "东" + "北", "粤" + "语", "闽" + "南", "口音" + "浓重", "方言" + "口音"}) {
+                            if (t.contains(dia)) { hits.add(f.getFileName() + " 内嵌方言[" + dia + "]"); return; }
+                        }
+                    } catch (Exception ignore) { }
+                });
+            }
+        }
+        check("T30 配置外置: 系统侧零方言内嵌（音色/口音一律项目侧配置驱动）", hits.isEmpty(),
+                hits.isEmpty() ? null : String.join("; ", hits));
+    }
+
+    // ── T31 口型能力（lipsync）：plan 切片 / shot 单镜 / batch 批量 ─────────────
+    private static void t31_lipsyncPlanShotBatch() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t31");
+        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+
+        // ① plan 缺 timeline 必须 FAIL（驱动音频必须与音轨同源，不许另算一套时间）
+        Map<String, Object> a0 = new LinkedHashMap<>();
+        a0.put("lineAudioDir", dir.resolve("aud").toString());
+        check("T31 lipsync.plan: 缺 timeline → FAIL",
+                prodline.plugins.LipsyncPlugin.plan(a0).status().equals(Capability.ActionResult.FAIL),
+                "驱动音频必须与 timeline 同源，缺了不能放行");
+
+        // ② 备料：2 句时间轴 + 2 个句音频
+        Path aud = dir.resolve("aud");
+        Files.createDirectories(aud);
+        Files.write(aud.resolve("line_00.wav"), prodline.plugins.VoicePlugin.silentWav(1.0, 16000));
+        Files.write(aud.resolve("line_01.wav"), prodline.plugins.VoicePlugin.silentWav(2.0, 16000));
+        Path tl = dir.resolve("timeline.json");
+        Files.writeString(tl, "[{\"index\":0,\"who\":\"role_a\",\"start\":0.0,\"end\":1.0,"
+                + "\"duration\":1.0,\"text\":\"第一句测试台词\"},"
+                + "{\"index\":1,\"who\":\"role_b\",\"start\":1.5,\"end\":3.5,"
+                + "\"duration\":2.0,\"text\":\"第二句测试台词\"}]");
+
+        // ③ 缺 shotMap 必须 FAIL（镜→句映射是项目侧数据，系统不替项目猜）
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("timeline", tl.toString());
+        a1.put("lineAudioDir", aud.toString());
+        a1.put("outDir", dir.resolve("drv").toString());
+        a1.put("listOut", dir.resolve("list.json").toString());
+        check("T31 lipsync.plan: 缺 shotMap → FAIL",
+                prodline.plugins.LipsyncPlugin.plan(a1).status().equals(Capability.ActionResult.FAIL),
+                "镜→句映射由项目侧提供，缺了不能瞎猜");
+
+        // ④ plan 正常：单句镜直取、多句镜按 gap 拼接
+        Map<String, Object> a2 = new LinkedHashMap<>(a1);
+        Map<String, Object> sm = new LinkedHashMap<>();
+        sm.put("1", List.of(0));
+        sm.put("2", List.of(0, 1));
+        a2.put("shotMap", sm);
+        a2.put("gapSec", 0.35);
+        a2.put("ffmpeg", ffmpeg);
+        Capability.ActionResult r2 = prodline.plugins.LipsyncPlugin.plan(a2);
+        boolean planOk = r2.status().equals(Capability.ActionResult.PASS);
+        double multi = -1;
+        if (planOk && Files.isRegularFile(dir.resolve("list.json"))) {
+            // 清单必须是顶层数组（下游 batch 脚本直接 for item in lst，包一层对象会 TypeError）
+            Object root = Json.parse(Files.readString(dir.resolve("list.json")));
+            boolean isArr = root instanceof List<?>;
+            check("T31 lipsync.plan: 清单为顶层数组（下游 batch 直接遍历）", isArr,
+                    isArr ? null : "got=" + root.getClass().getSimpleName());
+            if (isArr) {
+                for (Object o : (List<?>) root) {
+                    Map<String, Object> s = (Map<String, Object>) o;
+                    if (prodline.plugins.VoicePlugin.num(s.get("shot"), -1) == 2) multi = prodline.plugins.VoicePlugin.num(s.get("audioSec"), -1);
+                }
+            }
+        }
+        check("T31 lipsync.plan: 生成清单与驱动音频", planOk,
+                planOk ? null : String.valueOf(r2.data().get("why")));
+        // 1.0s + 0.35s 间隔 + 2.0s = 3.35s
+        check("T31 lipsync.plan: 多句镜按 gap 拼接（1.0+0.35+2.0≈3.35s）",
+                Math.abs(multi - 3.35) < 0.25, "got=" + multi);
+
+        // ⑤ shot 缺 video 必须 FAIL
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("audio", aud.resolve("line_00.wav").toString());
+        a3.put("out", dir.resolve("o.mp4").toString());
+        check("T31 lipsync.shot: 缺 video → FAIL",
+                prodline.plugins.LipsyncPlugin.shot(a3).status().equals(Capability.ActionResult.FAIL), null);
+
+        // ⑥ shot 命令构造：参数必须原样透传给既有脚本（不跑推理，只验命令）
+        Map<String, Object> a4 = new LinkedHashMap<>();
+        a4.put("python", "py");
+        a4.put("pluginsDir", dir.resolve("plugins").toString());
+        a4.put("video", dir.resolve("s01.mp4").toString());
+        a4.put("audio", aud.resolve("line_00.wav").toString());
+        a4.put("out", dir.resolve("o.mp4").toString());
+        a4.put("model", "1.5");
+        a4.put("steps", 32);
+        a4.put("guidanceScale", 1.0);
+        a4.put("deepcache", false);
+        a4.put("padAudio", false);
+        a4.put("trimToVideo", false);
+        a4.put("leadSec", 0.30);
+        a4.put("seed", 99);
+        List<String> c4 = prodline.plugins.LipsyncPlugin.shotCommand(a4);
+        String joined = String.join(" ", c4);
+        boolean cmdOk = joined.contains("--model 1.5") && joined.contains("--steps 32")
+                && joined.contains("--guidance-scale 1.000") && joined.contains("--seed 99")
+                && joined.contains("--no-deepcache") && joined.contains("--no-pad-audio")
+                && joined.contains("--no-trim-to-video") && joined.contains("--lead-sec 0.300")
+                && !joined.contains("--fps-out");
+        check("T31 lipsync.shot: 参数原样透传（model/steps/gs/seed/开关/lead）", cmdOk, joined);
+
+        // ⑦ batch 缺清单必须 FAIL；命令构造带 --list
+        Map<String, Object> a5 = new LinkedHashMap<>();
+        a5.put("python", "py");
+        a5.put("pluginsDir", dir.resolve("plugins").toString());
+        check("T31 lipsync.batch: 缺 list → FAIL",
+                prodline.plugins.LipsyncPlugin.batch(a5).status().equals(Capability.ActionResult.FAIL), null);
+        a5.put("list", dir.resolve("list.json").toString());
+        a5.put("guidanceScale", 1.5);
+        List<String> c5 = prodline.plugins.LipsyncPlugin.batchCommand(a5);
+        check("T31 lipsync.batch: 命令带 --list 与 --guidance-scale",
+                String.join(" ", c5).contains("--list") && String.join(" ", c5).contains("--guidance-scale 1.500"),
+                String.join(" ", c5));
+    }
+
+    // ── T32 画质链路（upscale）：空放大/闪烁检测 + 超分 + 后处理串链 ──────────
+    private static void t32_upscaleQualityChain() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t32");
+        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        // 造两个小视频当 raw / delivered（只验参数与命令，不跑超分推理）
+        Path raw = dir.resolve("raw.mp4");
+        Path delivered = dir.resolve("delivered.mp4");
+        java.util.List<String> mk = java.util.List.of(ffmpeg, "-y", "-f", "lavfi", "-i",
+                "color=c=gray:s=320x240:d=1:r=24", "-c:v", "libx264", "-preset", "ultrafast", raw.toString());
+        prodline.util.Proc.run(mk, null, null, 120);
+        Files.copy(raw, delivered, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        String plugins = dir.resolve("plugins").toString();
+
+        // ① 缺对照片必须 FAIL（空放大检测本质是两版比对，少了就判不了）
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", plugins);
+        a1.put("raw", raw.toString());
+        check("T32 upscale.srCheck: 缺 delivered → FAIL",
+                prodline.plugins.UpscalePlugin.srCheck(a1).status().equals(Capability.ActionResult.FAIL), null);
+
+        // ② srCheck 命令构造：规格与阈值必须原样透传（规格是项目侧数据，系统不硬编码）
+        a1.put("delivered", delivered.toString());
+        a1.put("specW", 1080);
+        a1.put("specH", 1920);
+        a1.put("specFpsMin", 25.0);
+        a1.put("specKbpsMin", 5500.0);
+        a1.put("maxPsnr", 30.0);
+        a1.put("baseline", "auto");
+        String c1 = String.join(" ", prodline.plugins.UpscalePlugin.srCheckCommand(a1));
+        check("T32 upscale.srCheck: 规格/阈值原样透传",
+                c1.contains("--spec-w 1080") && c1.contains("--spec-h 1920")
+                        && c1.contains("--spec-fps-min 25.000") && c1.contains("--spec-kbps-min 5500.000")
+                        && c1.contains("--max-psnr 30.000") && c1.contains("--baseline auto")
+                        && c1.contains("--raw") && c1.contains("--delivered"), c1);
+
+        // ③ flicker 缺 video → FAIL；命令带 --video / --ref
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", plugins);
+        check("T32 upscale.flicker: 缺 video → FAIL",
+                prodline.plugins.UpscalePlugin.flicker(a2).status().equals(Capability.ActionResult.FAIL), null);
+        a2.put("video", delivered.toString());
+        a2.put("ref", raw.toString());
+        a2.put("maxFrames", 120);
+        String c2 = String.join(" ", prodline.plugins.UpscalePlugin.flickerCommand(a2));
+        check("T32 upscale.flicker: 命令带 --video/--ref/--max-frames",
+                c2.contains("--video") && c2.contains("--ref") && c2.contains("--max-frames 120"), c2);
+
+        // ④ 超分缺 in → FAIL（fail-closed：不静默退回插值放大）
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("python", "py");
+        a3.put("pluginsDir", plugins);
+        a3.put("out", dir.resolve("sr.mp4").toString());
+        check("T32 upscale.run: 缺 in → FAIL（fail-closed，不静默插值）",
+                prodline.plugins.UpscalePlugin.run(a3).status().equals(Capability.ActionResult.FAIL), null);
+
+        // ⑤ postprocess 缺 rawDir → FAIL；命令带段清单与后缀
+        Map<String, Object> a4 = new LinkedHashMap<>();
+        a4.put("python", "py");
+        a4.put("pluginsDir", plugins);
+        a4.put("rawDir", dir.resolve("nodir").toString());
+        check("T32 upscale.postprocess: rawDir 不存在 → FAIL",
+                prodline.plugins.UpscalePlugin.postprocess(a4).status().equals(Capability.ActionResult.FAIL), null);
+        a4.put("rawDir", dir.toString());
+        a4.put("segments", java.util.List.of("s01", "s02"));
+        a4.put("fps", 30.0);
+        a4.put("skipErase", true);
+        String c4 = String.join(" ", prodline.plugins.UpscalePlugin.postprocessCommand(a4));
+        check("T32 upscale.postprocess: 命令带 --raw-dir/--segments/--fps/--skip-erase",
+                c4.contains("--raw-dir") && c4.contains("--segments s01 s02")
+                        && c4.contains("--fps 30.000") && c4.contains("--skip-erase"), c4);
+    }
+
     // ── T21 cnToInt 千位扩展（V1 复检 GLM：>199 章解析失败→漏报） ────────────
     private static void t21_resumeRebuild() throws Exception {
         boolean cn = prodline.plugins.TomatoPlugin.cnToInt("二百三十") == 230
@@ -1070,11 +1527,17 @@ public final class SelfTest {
 
     /** T12 环境哨兵：捕获组正则若再出现"静默 no-match"（2026-10-03 凌晨暂态故障），这里当场变红。 */
     private static void t12_regexEnvironmentSentinel() {
-        Matcher m = Pattern.compile("^(\\d+)_").matcher("12_ab");
-        boolean ok = m.matches() && m.group(1).equals("12");
-        check("T12 环境哨兵: 正则 matches 正常", ok,
-                "本机 JDK 正则引擎异常（如 ^([0-9]+)_ 匹配 12_ab 静默 false）——环境问题非代码问题；"
-                + "处置见 win-env-pitfalls / 换干净 JDK 对照，prodline 代码已零正则不受影响");
+        // 注意语义：matches() 要求全串匹配，前缀正则必须补 .*；前缀提取一律用 find()。
+        // （2026-10-04 修正：旧哨兵用 matches() 配 "^(\d+)_" 永远 false，是代码写错不是 JDK 问题，
+        //   曾误导排查方向到"换 JDK"。现两种语义各测一次，任一异常才判环境故障。）
+        Matcher mf = Pattern.compile("^(\\d+)_").matcher("12_ab");
+        boolean findOk = mf.find() && mf.group(1).equals("12");
+        Matcher mm = Pattern.compile("^(\\d+)_.*").matcher("12_ab");
+        boolean matchesOk = mm.matches() && mm.group(1).equals("12");
+        boolean ok = findOk && matchesOk;
+        check("T12 环境哨兵: 正则 find/matches 均正常", ok,
+                "JDK 正则引擎异常（find=" + findOk + " matches=" + matchesOk + "）——环境问题非代码问题；"
+                + "处置见 win-env-pitfalls / 换干净 JDK 对照");
     }
 
     private static void t11_gateFinalPureLogic() {
@@ -1092,5 +1555,295 @@ public final class SelfTest {
         List<String> miss2 = GatesPlugin.missingDialogues(sb, "只有半句 江爷您刚说啥");
         boolean cov = miss1.isEmpty() && miss2.size() == 1 && miss2.get(0).contains("忘了");
         check("T11 G3纯逻辑: 时长容差/归一化/台词覆盖比对", tol && norm && cov, "miss2=" + miss2);
+    }
+
+    // ── T33 质检门禁（旧 qc-gate）：缺范围/缺入参 FAIL + 阈值与设备原样透传 ────
+    private static void t33_qcGate() {
+        Map<String, Object> a0 = new LinkedHashMap<>();
+        a0.put("python", "py");
+        a0.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.QcGatePlugin.run(a0).status().equals(Capability.ActionResult.FAIL);
+        a0.put("all", true);
+        String c0 = String.join(" ", prodline.plugins.QcGatePlugin.runCommand(a0));
+        boolean c0ok = c0.contains("qc_gate.py") && c0.contains("--all");
+
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r2 = prodline.plugins.QcGatePlugin.identity(a1).status().equals(Capability.ActionResult.FAIL);
+        a1.put("shots", "1-1,1-2");
+        a1.put("char", "role_a");
+        a1.put("passT", 0.62);
+        a1.put("impostorT", 0.4);
+        a1.put("intraT", 0.88);
+        String c1 = String.join(" ", prodline.plugins.QcGatePlugin.identityCommand(a1));
+        boolean c1ok = c1.contains("--shots 1-1,1-2") && c1.contains("--char role_a")
+                && c1.contains("--pass-t 0.620") && c1.contains("--impostor-t 0.400")
+                && c1.contains("--intra-t 0.880");
+
+        // 口型门默认 CPU：质检不该抢出片的 GPU
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", "nosuchdir");
+        boolean r3 = prodline.plugins.QcGatePlugin.lipsync(a2).status().equals(Capability.ActionResult.FAIL);
+        a2.put("shots", "1-1");
+        a2.put("vshift", 12);
+        String c2 = String.join(" ", prodline.plugins.QcGatePlugin.lipsyncCommand(a2));
+        boolean c2ok = c2.contains("--device cpu") && c2.contains("--vshift 12");
+
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("python", "py");
+        a3.put("pluginsDir", "nosuchdir");
+        boolean r4 = prodline.plugins.QcGatePlugin.appearance(a3).status().equals(Capability.ActionResult.FAIL);
+        check("T33 质检门禁: 各门缺范围/入参 FAIL；阈值与设备原样透传（口型门默认 CPU 不抢 GPU）",
+                r1 && c0ok && r2 && c1ok && r3 && c2ok && r4, c1 + " | " + c2);
+    }
+
+    // ── T34 擦字与水印：detect 必挂开关；去水印无输入范围不许跑 ────────────────
+    private static void t34_eraseAndWatermark() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t34");
+        Path video = dir.resolve("v.mp4");
+        Files.writeString(video, "x");
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.EraseTextPlugin.run(a1).status().equals(Capability.ActionResult.FAIL);
+        a1.put("video", video.toString());
+        a1.put("frames", "28-54");
+        a1.put("pad", 12);
+        String c1 = String.join(" ", prodline.plugins.EraseTextPlugin.command(a1));
+        boolean c1ok = c1.contains("--video") && c1.contains("--frames 28-54") && c1.contains("--pad 12")
+                && !c1.contains("--detect-only");
+        Map<String, Object> a2 = new LinkedHashMap<>(a1);
+        a2.put("detectOnly", true);
+        boolean c2ok = String.join(" ", prodline.plugins.EraseTextPlugin.command(a2)).contains("--detect-only");
+
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("python", "py");
+        a3.put("pluginsDir", "nosuchdir");
+        boolean r2 = prodline.plugins.WatermarkPlugin.remove(a3).status().equals(Capability.ActionResult.FAIL);
+        a3.put("image", java.util.List.of("a.png", "b.png"));
+        a3.put("keep", true);
+        a3.put("dryRun", true);
+        String c3 = String.join(" ", prodline.plugins.WatermarkPlugin.removeCommand(a3));
+        boolean c3ok = c3.contains("--image a.png") && c3.contains("--image b.png")
+                && c3.contains("--keep") && c3.contains("--dry-run");
+        check("T34 擦字/水印: 缺入参 FAIL；detect 必挂 --detect-only；去水印无输入范围 FAIL",
+                r1 && c1ok && c2ok && r2 && c3ok, c1 + " | " + c3);
+    }
+
+    // ── T35 参考图 / 漫剧形态扩展 ───────────────────────────────────────────
+    private static void t35_refsAndDramaExt() {
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.DramaExtPlugin.parallax(a1).status().equals(Capability.ActionResult.FAIL);
+        a1.put("layers", "layers.json");
+        a1.put("out", "o.mp4");
+        a1.put("dur", 5.0);
+        a1.put("move", "pan_left");
+        a1.put("fps", 25);
+        a1.put("threads", 8);
+        String c1 = String.join(" ", prodline.plugins.DramaExtPlugin.parallaxCommand(a1));
+        boolean c1ok = c1.contains("--layers layers.json") && c1.contains("--out o.mp4")
+                && c1.contains("--dur 5.000") && c1.contains("--move pan_left")
+                && c1.contains("--fps 25") && c1.contains("--threads 8");
+
+        // 无脸豁免是"先声明、后改判"两步：缺任一步都不许放行
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", "nosuchdir");
+        boolean r2 = prodline.plugins.DramaExtPlugin.faceless(a2).status().equals(Capability.ActionResult.FAIL);
+        a2.put("ep", "1");
+        boolean r3 = prodline.plugins.DramaExtPlugin.faceless(a2).status().equals(Capability.ActionResult.FAIL);
+
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("python", "py");
+        a3.put("pluginsDir", "nosuchdir");
+        boolean r4 = prodline.plugins.DramaExtPlugin.textShield(a3).status().equals(Capability.ActionResult.FAIL);
+        Map<String, Object> a4 = new LinkedHashMap<>();
+        a4.put("python", "py");
+        a4.put("pluginsDir", "nosuchdir");
+        boolean r5 = prodline.plugins.DramaExtPlugin.motionScan(a4).status().equals(Capability.ActionResult.FAIL);
+        check("T35 漫剧扩展: 视差缺 layers/out FAIL + 参数透传；无脸豁免两步缺一 FAIL；文字保护/运动量缺入参 FAIL",
+                r1 && c1ok && r2 && r3 && r4 && r5, c1);
+    }
+
+    // ── T36 装机与托管运维：动词不串台（同一脚本靠互斥开关区分，最易写错）─────────
+    private static void t36_bootstrapAndInfraOps() {
+        Map<String, Object> a = new LinkedHashMap<>();
+        a.put("python", "py");
+        a.put("pluginsDir", "nosuchdir");
+        a.put("verbose", true);
+        String p = String.join(" ", prodline.plugins.BootstrapPlugin.command(a, "--probe"));
+        String pl = String.join(" ", prodline.plugins.BootstrapPlugin.command(a, "--plan"));
+        String v = String.join(" ", prodline.plugins.BootstrapPlugin.command(a, "--verify"));
+        String co = String.join(" ", prodline.plugins.BootstrapPlugin.command(a, "--collect"));
+        boolean bootOk = p.contains("--probe") && !p.contains("--plan") && !p.contains("--verify") && !p.contains("--collect")
+                && pl.contains("--plan") && !pl.contains("--probe")
+                && v.contains("--verify") && !v.contains("--probe")
+                && co.contains("--collect") && !co.contains("--probe")
+                && v.contains("--verbose");
+        String st = String.join(" ", prodline.plugins.InfraOpsPlugin.command(a, "--status"));
+        String en = String.join(" ", prodline.plugins.InfraOpsPlugin.command(a, "--ensure"));
+        String dr = String.join(" ", prodline.plugins.InfraOpsPlugin.command(a, "--dry-run"));
+        boolean infraOk = st.contains("--status") && !st.contains("--ensure") && !st.contains("--dry-run")
+                && en.contains("--ensure") && !en.contains("--status")
+                && dr.contains("--dry-run") && !dr.contains("--ensure");
+        check("T36 装机/运维: 装机动词与运维动词各自只挂自己的开关（不串台）", bootOk && infraOk, p + " | " + st);
+    }
+
+    // ── T37 队列守护与全流程编排 ────────────────────────────────────────────
+    private static void t37_queueAndFlowRun() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t37");
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.QueueRunnerPlugin.run(a1).status().equals(Capability.ActionResult.FAIL);
+        a1.put("queue", dir.resolve("nope.json").toString());
+        boolean r2 = prodline.plugins.QueueRunnerPlugin.run(a1).status().equals(Capability.ActionResult.FAIL);
+        Path q = dir.resolve("q.json");
+        Files.writeString(q, "[]");
+        a1.put("queue", q.toString());
+        a1.put("script", "s.md");
+        a1.put("styleHint", "kw");
+        a1.put("noQc", true);
+        String c1 = String.join(" ", prodline.plugins.QueueRunnerPlugin.runCommand(a1));
+        boolean c1ok = c1.contains("--queue") && c1.contains("--script s.md")
+                && c1.contains("--style-hint kw") && c1.contains("--no-qc");
+
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", "nosuchdir");
+        a2.put("manifest", "wf.json");
+        a2.put("from", "3");
+        a2.put("only", "5");
+        a2.put("dryRun", true);
+        String c2 = String.join(" ", prodline.plugins.FlowRunPlugin.command(a2));
+        boolean c2ok = c2.contains("--manifest wf.json") && c2.contains("--from 3")
+                && c2.contains("--only 5") && c2.contains("--dry-run");
+        check("T37 队列守护/全流程编排: 队列 JSON 缺失或不存在 FAIL；断点续跑与演练参数透传",
+                r1 && r2 && c1ok && c2ok, c1 + " | " + c2);
+    }
+
+    // ── T38 配音补齐（定角 / 音轨守卫 / 种子守卫 / 配乐 / 模型拉取）─────────────
+    private static void t38_voiceExtras() {
+        Map<String, Object> a = new LinkedHashMap<>();
+        a.put("python", "py");   // 故意不给 pluginsDir：应 FAIL 且不起子进程
+        boolean cast = prodline.plugins.VoicePlugin.cast(a).status().equals(Capability.ActionResult.FAIL);
+        boolean audit = prodline.plugins.VoicePlugin.audit(a).status().equals(Capability.ActionResult.FAIL);
+        boolean guard = prodline.plugins.VoicePlugin.seedGuard(a).status().equals(Capability.ActionResult.FAIL);
+        boolean bgm = prodline.plugins.VoicePlugin.bgm(a).status().equals(Capability.ActionResult.FAIL);
+        boolean models = prodline.plugins.VoicePlugin.ttsModels(a).status().equals(Capability.ActionResult.FAIL);
+        check("T38 配音补齐(定角/音轨守卫/种子守卫/配乐/模型): 缺能力目录一律 FAIL（不静默跳过）",
+                cast && audit && guard && bgm && models, null);
+    }
+
+    // ── T39 七阶段门禁补齐：缺必填 FAIL + 参数透传（含 nargs=2 的双值开关）──────
+    private static void t39_stageGatesCoverage() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t39");
+        Path script = dir.resolve("script.md");
+        Files.writeString(script, "x");
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.GatesPlugin.gateByName("film", a1)
+                .status().equals(Capability.ActionResult.FAIL);   // 缺 film
+        a1.put("film", dir.resolve("none.mp4").toString());
+        boolean r2 = prodline.plugins.GatesPlugin.gateByName("film", a1)
+                .status().equals(Capability.ActionResult.FAIL);   // film 不存在
+        boolean r3 = prodline.plugins.GatesPlugin.gateByName("delivery", new LinkedHashMap<>(Map.of(
+                "python", "py", "pluginsDir", "nosuchdir")))
+                .status().equals(Capability.ActionResult.FAIL);   // 缺 pack 与 ep
+
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", "nosuchdir");
+        a2.put("ep", 2);
+        a2.put("shots", java.util.List.of("1-1", "1-2"));
+        a2.put("out", "sheet.png");
+        a2.put("cols", 3);
+        String c2 = String.join(" ", prodline.plugins.GatesPlugin.gateCommandByName("styleSheet", a2));
+        boolean c2ok = c2.contains("--ep 2") && c2.contains("--shots 1-1") && c2.contains("--shots 1-2")
+                && c2.contains("--out sheet.png") && c2.contains("--cols 3") && c2.contains("--at 0.500");
+
+        // --confirm 是「一个开关跟两个值」，不能拆成两个 --confirm
+        Map<String, Object> a3 = new LinkedHashMap<>();
+        a3.put("python", "py");
+        a3.put("pluginsDir", "nosuchdir");
+        a3.put("confirm", java.util.List.of("1-1", "ink"));
+        String c3 = String.join(" ", prodline.plugins.GatesPlugin.gateCommandByName("style", a3));
+        boolean c3ok = c3.contains("--confirm 1-1 ink");
+        check("T39 七阶段门禁: 缺必填 FAIL（含文件不存在）；画风基线参数透传；--confirm 双值不拆",
+                r1 && r2 && r3 && c2ok && c3ok, c2 + " | " + c3);
+    }
+
+    // ── T40 交付与合规标识（AI 标识是硬要求，缺输入不许静默跳过）────────────────
+    private static void t40_deliverCompliance() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t40");
+        Path film = dir.resolve("film.mp4");
+        Files.writeString(film, "x");
+        Map<String, Object> a1 = new LinkedHashMap<>();
+        a1.put("python", "py");
+        a1.put("pluginsDir", "nosuchdir");
+        boolean r1 = prodline.plugins.DeliverPlugin.pack(a1).status().equals(Capability.ActionResult.FAIL);
+        a1.put("film", film.toString());
+        boolean r2 = prodline.plugins.DeliverPlugin.pack(a1).status().equals(Capability.ActionResult.FAIL); // 缺 ep
+        Map<String, Object> a2 = new LinkedHashMap<>();
+        a2.put("python", "py");
+        a2.put("pluginsDir", "nosuchdir");
+        boolean r3 = prodline.plugins.DeliverPlugin.aiLabel(a2).status().equals(Capability.ActionResult.FAIL);
+        a2.put("in", film.toString());
+        a2.put("out", dir.resolve("o.mp4").toString());
+        a2.put("headSec", 4.0);
+        a2.put("noCorner", true);
+        String c2 = String.join(" ", prodline.plugins.DeliverPlugin.labelCommand(a2));
+        boolean c2ok = c2.contains("--in") && c2.contains("--out") && c2.contains("--head-sec 4.000")
+                && c2.contains("--no-corner");
+        check("T40 交付与合规: 打包缺成片/集号 FAIL；AI 标识缺输入 FAIL + 参数透传",
+                r1 && r2 && r3 && c2ok, c2);
+    }
+
+    // ── T41 搬迁覆盖总闸：旧协议全部命令必须已在新协议注册（防漏注册）─────────────
+    private static void t41_migrationCoverage() {
+        EventBus bus = new EventBus();
+        try {
+            CapabilityContext ctx = new CapabilityContext(io.cordis4j.core.Contexts.create(), bus,
+                    Map.of(), Path.of("."));
+            List<Capability> caps = List.<Capability>of(
+                    new prodline.plugins.ExecPlugin(),
+                    new prodline.plugins.QcGatePlugin(), new prodline.plugins.EraseTextPlugin(),
+                    new prodline.plugins.WatermarkPlugin(), new prodline.plugins.RefsPlugin(),
+                    new prodline.plugins.DramaExtPlugin(), new prodline.plugins.BootstrapPlugin(),
+                    new prodline.plugins.InfraOpsPlugin(), new prodline.plugins.QueueRunnerPlugin(),
+                    new prodline.plugins.FlowRunPlugin(), new prodline.plugins.DeliverPlugin(),
+                    new prodline.plugins.VoicePlugin(), new prodline.plugins.GatesPlugin(),
+                    new prodline.plugins.EditPlugin(), new prodline.plugins.StandardFlowPlugin());
+            CapabilityLoader.install(caps, ctx);
+            java.util.Set<String> acts = ctx.actions().keySet();
+            List<String> need = List.of(
+                    "qc.run", "qc.identity", "qc.beast", "qc.appearance", "qc.lipsync",
+                    "erase.run", "erase.detect", "wm.check", "wm.remove",
+                    "refs.build", "refs.probe",
+                    "drama.gpuMem", "drama.motionScan", "drama.faceless", "drama.textShield",
+                    "drama.styleState", "drama.parallax",
+                    "bootstrap.probe", "bootstrap.plan", "bootstrap.verify", "bootstrap.collect",
+                    "infra.status", "infra.ensure", "infra.dryRun",
+                    "queue.run", "queue.whenIdle", "flowrun.run",
+                    "deliver.pack", "deliver.aiLabel",
+                    "voice.cast", "voice.audit", "voice.seedGuard", "voice.bgm", "voice.ttsModels",
+                    "gates.aiFlavor", "gates.delivery", "gates.editing", "gates.film", "gates.originality",
+                    "gates.prompt", "gates.refset", "gates.scene", "gates.seam", "gates.style",
+                    "gates.text", "gates.styleSheet",
+                    "edit.manifest", "flow.ready", "flow.log");
+            List<String> miss = new ArrayList<>();
+            for (String n : need) if (!acts.contains(n)) miss.add(n);
+            check("T41 搬迁覆盖: 旧协议命令已在新协议注册（" + need.size() + " 个 action 全在表内）",
+                    miss.isEmpty(), miss.isEmpty() ? null : "缺失=" + miss);
+        } catch (Exception e) {
+            check("T41 搬迁覆盖", false, prodline.util.Proc.stack(e));
+        } finally {
+            bus.close();
+        }
     }
 }

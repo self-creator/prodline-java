@@ -1,0 +1,217 @@
+package prodline.plugins;
+
+import prodline.kernel.Capability;
+import prodline.kernel.CapabilityContext;
+import prodline.util.Json;
+import prodline.util.Proc;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 字幕能力：SRT 生成 + 烧录。
+ *
+ * <p>要点（2026-10-04；起因：成片曾出现字幕与声音错位）：
+ * <ul>
+ *   <li>时间轴<b>只</b>取自 {@code timeline.json}（voice.synth 由实测音频时长产出），
+ *       与整轨音轨同源 —— 不再用台词表里估算的 {@code at}。</li>
+ *   <li>可选对齐守卫：给 {@code audio}（整轨）+ {@code toleranceSec} 实测总长，
+ *       字幕末条结束时间与音轨差超容差 → 按 {@code requireAlign} 判 FAIL/WARN，
+ *       "字幕与声音错开"必须当场红，不许带病出片。</li>
+ *   <li>烧录走 ffmpeg subtitles 滤镜；Windows 路径的 {@code :} {@code \\} {@code '}
+ *       必须转义（滤镜参数分隔符冲突，实测踩过）。</li>
+ * </ul>
+ */
+/** 配置外置原则：本插件不含任何角色名/口音/方言——字幕文本与时间轴全部来自 timeline.json。 */
+public final class SubtitlePlugin implements Capability {
+
+    @Override public String name() { return "subtitle"; }
+
+    @Override public void apply(CapabilityContext ctx) {
+        ctx.registerAction("subtitle.build", SubtitlePlugin::build);
+        ctx.registerAction("subtitle.burn", SubtitlePlugin::burn);
+    }
+
+    // ── subtitle.build ──
+    // args: { timeline, out, maxChars?(18), minSec?(0.8), audio?, toleranceSec?(0.5), requireAlign?(false) }
+    // 无 timeline 时回退：{ lines, audioDir, audioPrefix("line_"), audioSuffix(".wav"), ffmpeg, gapSec, baseSec }
+    public static Capability.ActionResult build(Map<String, Object> args) throws Exception {
+        String outS = Json.str(args, "out");
+        int maxChars = (int) Json.longOr(args, "maxChars", 18);
+        double minSec = VoicePlugin.num(args.get("minSec"), 0.8);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        String src;
+        double tlTailSec = 0.0;   // 时间轴自带的混音尾巴（对齐口径要用它）
+
+        String tl = Json.strOr(args, "timeline", null);
+        if (tl != null && Files.isRegularFile(Path.of(tl))) {
+            Map<String, Object> doc = Json.parseObj(Files.readString(Path.of(tl), StandardCharsets.UTF_8));
+            for (Object o : Json.arr(doc, "lines")) {
+                if (!(o instanceof Map<?, ?> m)) continue;
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("start", VoicePlugin.num(m.get("start"), 0.0));
+                r.put("end", VoicePlugin.num(m.get("end"), 0.0));
+                r.put("text", String.valueOf(m.get("text")));
+                rows.add(r);
+            }
+            tlTailSec = VoicePlugin.num(doc.get("tailSec"), 0.0);
+            src = "timeline";
+        } else {
+            // 回退：台词表 + 逐句音频实测时长（与 voice.synth 的 measured 规则一致）
+            String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
+            Path dir = Path.of(Json.str(args, "audioDir"));
+            String prefix = Json.strOr(args, "audioPrefix", "line_");
+            String suffix = Json.strOr(args, "audioSuffix", ".wav");
+            double gap = VoicePlugin.num(args.get("gapSec"), 0.35);
+            List<Object> lines = VoicePlugin.loadLines(Path.of(Json.str(args, "lines")));
+            double cursor = args.containsKey("baseSec") ? VoicePlugin.num(args.get("baseSec"), 0.0)
+                    : (lines.isEmpty() ? 0.0 : VoicePlugin.num(((Map<?, ?>) lines.get(0)).get("at"), 0.0));
+            for (int i = 0; i < lines.size(); i++) {
+                if (!(lines.get(i) instanceof Map<?, ?> m)) continue;
+                Path f = dir.resolve(prefix + String.format("%02d", i) + suffix);
+                if (!Files.isRegularFile(f)) {
+                    return Capability.ActionResult.fail(Map.of("why", "逐句音频缺失: " + f + "（先跑 voice.synth）"));
+                }
+                double dur = Proc.durationSec(ffmpeg, f);
+                if (dur <= 0) return Capability.ActionResult.fail(Map.of("why", "时长测不出: " + f));
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("start", cursor);
+                r.put("end", cursor + dur);
+                r.put("text", String.valueOf(m.get("text")));
+                rows.add(r);
+                cursor = cursor + dur + gap;
+            }
+            src = "measured";
+        }
+        if (rows.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "无可字幕内容（timeline/lines 都为空）"));
+
+        StringBuilder srt = new StringBuilder();
+        double lastEnd = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            Map<String, Object> r = rows.get(i);
+            double s = VoicePlugin.num(r.get("start"), 0.0);
+            double e = Math.max(VoicePlugin.num(r.get("end"), 0.0), s + minSec);
+            lastEnd = Math.max(lastEnd, e);
+            srt.append(i + 1).append('\n')
+               .append(ts(s)).append(" --> ").append(ts(e)).append('\n')
+               .append(wrap(String.valueOf(r.get("text")), maxChars)).append("\n\n");
+        }
+        Path out = Path.of(outS);
+        if (out.getParent() != null) Files.createDirectories(out.getParent());
+        Files.writeString(out, srt.toString(), StandardCharsets.UTF_8);
+
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("out", out.toString());
+        d.put("entries", rows.size());
+        d.put("lastEnd", VoicePlugin.r2(lastEnd));
+        d.put("source", src);
+
+        // 对齐守卫：字幕末条 vs 整轨实测时长
+        // 对齐口径：整轨 = 字幕末条 + tailSec（混音尾巴）。不把尾巴算进去会恒差 tailSec 而误判。
+        double tailSec = VoicePlugin.num(args.get("tailSec"), tlTailSec);
+        String audio = Json.strOr(args, "audio", null);
+        if (audio != null && Files.isRegularFile(Path.of(audio))) {
+            String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
+            double track = Proc.durationSec(ffmpeg, Path.of(audio));
+            double expect = lastEnd + tailSec;
+            double tol = VoicePlugin.num(args.get("toleranceSec"), 0.5);
+            d.put("trackSec", VoicePlugin.r2(track));
+            d.put("expectSec", VoicePlugin.r2(expect));
+            d.put("deltaSec", VoicePlugin.r2(track - expect));
+            if (track > 0 && Math.abs(track - expect) > tol) {
+                d.put("why", "字幕末条+尾巴 " + VoicePlugin.r2(expect) + "s 与整轨 " + VoicePlugin.r2(track)
+                        + "s 差 " + VoicePlugin.r2(Math.abs(track - expect)) + "s > 容差 " + tol
+                        + "s（字幕会与声音错开）");
+                if (Json.boolOr(args, "requireAlign", false)) return Capability.ActionResult.fail(d);
+                d.put("warn", "字幕/音轨未对齐（未开 requireAlign，放行但留痕）");
+            }
+        }
+        return Capability.ActionResult.pass(d);
+    }
+
+    // ── subtitle.burn ──
+    // args: { video, srt, ffmpeg, out, fontName?, fontSize?(20), marginV?(60), outline?(2) }
+    public static Capability.ActionResult burn(Map<String, Object> args) {
+        String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
+        Path video = Path.of(Json.str(args, "video"));
+        Path srt = Path.of(Json.str(args, "srt"));
+        Path out = Path.of(Json.str(args, "out"));
+        if (!Files.isRegularFile(video)) return Capability.ActionResult.fail(Map.of("why", "视频不存在: " + video));
+        if (!Files.isRegularFile(srt)) return Capability.ActionResult.fail(Map.of("why", "字幕不存在: " + srt));
+
+        List<String> cmd = burnCommand(ffmpeg, video, srt, out,
+                Json.strOr(args, "fontName", "Microsoft YaHei"),
+                (int) Json.longOr(args, "fontSize", 20),
+                (int) Json.longOr(args, "marginV", 60),
+                (int) Json.longOr(args, "outline", 2),
+                Json.strOr(args, "preset", "veryfast"),
+                Json.strOr(args, "crf", "19"));
+        try { Files.createDirectories(out.getParent()); } catch (Exception ignored) { }
+
+        Proc.Out o = Proc.run(cmd, null, null, 3600);
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("cmd", cmd.toString());
+        d.put("exit", o.code());
+        d.put("stderrTail", o.tail(12));
+        if (o.code() != 0 || !Files.exists(out)) {
+            d.put("why", "烧录失败 exit=" + o.code() + "（常见原因：字体名不存在 / 字幕文件编码非 UTF-8）");
+            return Capability.ActionResult.fail(d);
+        }
+        d.put("out", out.toString());
+        d.put("md5", Proc.md5(out));
+        return Capability.ActionResult.pass(d);
+    }
+
+    /** 烧录命令（抽出供自检断言：转义是否正确）。 */
+    public static List<String> burnCommand(String ffmpeg, Path video, Path srt, Path out,
+                                    String fontName, int fontSize, int marginV, int outline,
+                                    String preset, String crf) {
+        String f = "subtitles=filename='" + escFilterPath(srt.toString())
+                + "':force_style='" + escStyle("FontName=" + fontName + ",FontSize=" + fontSize
+                + ",MarginV=" + marginV + ",Outline=" + outline + ",Alignment=2") + "'";
+        return List.of(ffmpeg, "-y", "-i", video.toString(), "-vf", f,
+                "-c:v", "libx264", "-preset", preset, "-crf", crf, "-c:a", "copy", out.toString());
+    }
+
+    /** 滤镜参数里的路径转义：\ → /，: → \:，' → \\'（滤镜用 : 与 ' 做分隔，不转会解析崩）。 */
+    public static String escFilterPath(String p) {
+        String s = p.replace("\\", "/");
+        s = s.replace("'", "\\'");
+        return s.replace(":", "\\:");
+    }
+    private static String escStyle(String s) { return s.replace("'", "\\'"); }
+
+    // ── helpers ──
+    public static String ts(double sec) {
+        if (sec < 0) sec = 0;
+        long ms = Math.round(sec * 1000.0);
+        long h = ms / 3_600_000; ms -= h * 3_600_000;
+        long m = ms / 60_000; ms -= m * 60_000;
+        long s = ms / 1000; ms -= s * 1000;
+        return String.format("%02d:%02d:%02d,%03d", h, m, s, ms);
+    }
+
+    /** 长句断行：先按标点断，再按 maxChars 硬切（避免一行到底出画）。 */
+    public static String wrap(String text, int maxChars) {
+        String t = text == null ? "" : text.trim();
+        if (t.length() <= maxChars || maxChars <= 0) return t;
+        StringBuilder sb = new StringBuilder();
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            line.append(c);
+            boolean punct = "，。！？；：、,.!?;: ".indexOf(c) >= 0;
+            if (line.length() >= maxChars || (punct && line.length() >= maxChars / 2)) {
+                sb.append(line).append('\n');
+                line.setLength(0);
+            }
+        }
+        if (line.length() > 0) sb.append(line);
+        return sb.toString().trim();
+    }
+}

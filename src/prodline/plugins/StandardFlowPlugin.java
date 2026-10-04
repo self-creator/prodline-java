@@ -53,6 +53,30 @@ public final class StandardFlowPlugin implements Capability {
             List<Object> stages = new ArrayList<>(Json.arrOr(ctx.profileObj("workflow"), "stages"));
             return StandardFlows.lint(t.get(), stages, new LinkedHashSet<>(ctx.actions().keySet()), allowExtra);
         });
+        // 2026-10-04 全量搬迁补齐：七阶段工作流的两个事件驱动动词
+        ctx.registerAction("flow.ready", a -> flowVerb(a, "--ready", "放行总闸不通过"));
+        ctx.registerAction("flow.log", a -> flowVerb(a, "--log", "事件台账读取失败"));
+    }
+
+    // ── flow.ready / flow.log（七阶段事件驱动：验证台账与放行总闸）─────────────
+    // ready = 总闸：产物送到人面前之前，要求全阶段新鲜 PASS；
+    //         FAIL / UNVERIFIED / STALE / MISSING 任一都不放行 —— 四态互异的意义就在这里。
+    // log   = 看最近的事件与验证台账（只读，回答"到底验过没有"）。
+    // args: { python, pluginsDir, projectRoot?, ep?, stage?, json?, rebuild?, ackGaps?,
+    //         reason?, by?, md5?, timeoutSec? }
+    private static Capability.ActionResult flowVerb(Map<String, Object> args, String verb, String why) {
+        String[][] spec = {
+                {"", verb, "B"},                 // 动词由 action 名固定
+                {"ep", "--ep", "I", "1"},
+                {"stage", "--stage", "s"},
+                {"json", "--json", "b"},
+                {"rebuild", "--rebuild", "b"},
+                {"ackGaps", "--ack-gaps", "b"},
+                {"reason", "--reason", "s"},
+                {"by", "--by", "s"},
+                {"md5", "--md5", "b"},
+        };
+        return ScriptBridge.run(args, "flow.py", spec, 1800, why);
     }
 
     private static Path dirOf(Map<String, Object> args) {

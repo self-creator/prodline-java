@@ -13,8 +13,23 @@ import prodline.plugins.H3NativePlugin;
 import prodline.plugins.LedgerPlugin;
 import prodline.plugins.ScaffoldPlugin;
 import prodline.plugins.StandardFlowPlugin;
+import prodline.plugins.VoicePlugin;
+import prodline.plugins.SubtitlePlugin;
+import prodline.plugins.LipsyncPlugin;
+import prodline.plugins.UpscalePlugin;
 import prodline.plugins.TomatoPlugin;
 import prodline.plugins.V41PipelinePlugin;
+// 2026-10-04 全量搬迁新增
+import prodline.plugins.QcGatePlugin;
+import prodline.plugins.EraseTextPlugin;
+import prodline.plugins.WatermarkPlugin;
+import prodline.plugins.RefsPlugin;
+import prodline.plugins.DramaExtPlugin;
+import prodline.plugins.BootstrapPlugin;
+import prodline.plugins.InfraOpsPlugin;
+import prodline.plugins.QueueRunnerPlugin;
+import prodline.plugins.FlowRunPlugin;
+import prodline.plugins.DeliverPlugin;
 import prodline.selftest.SelfTest;
 import prodline.util.Json;
 import prodline.util.Proc;
@@ -88,6 +103,23 @@ public final class Main {
                 new TomatoPlugin(),
                 new H3NativePlugin(),
                 new ScaffoldPlugin(),
+                new VoicePlugin(),
+                new SubtitlePlugin(),
+                new LipsyncPlugin(),
+                new UpscalePlugin(),
+                // 2026-10-04 全量搬迁（旧协议剩余能力）：质检 / 擦字 / 水印 / 参考图 / 漫剧扩展
+                new QcGatePlugin(),
+                new EraseTextPlugin(),
+                new WatermarkPlugin(),
+                new RefsPlugin(),
+                new DramaExtPlugin(),
+                // 工程化：装机 / 托管运维 / 队列守护 / 全流程编排
+                new BootstrapPlugin(),
+                new InfraOpsPlugin(),
+                new QueueRunnerPlugin(),
+                new FlowRunPlugin(),
+                // 交付与合规标识
+                new DeliverPlugin(),
                 new StandardFlowPlugin(),
                 new ArchivePlugin());
     }
@@ -338,13 +370,22 @@ public final class Main {
             }
             if (!seen) { System.err.println("--fromStage 不存在: " + from); return 2; }
         }
-        // --only <id>：只跑该阶段（其余以 SKIP 让路，waits 链不断——flow-run 取优移植）
+        // --only <id>[,<id>]：只跑指定阶段（其余以 SKIP 让路，waits 链不断——flow-run 取优移植）
+        // 2026-10-04：支持逗号分隔——上游被 skip 时 waits 不满足会导致目标阶段连带 SKIP，
+        // 想跑下游必须把上游一起列进来（--skip 早已支持逗号，此处原为不一致）
         String only = argValue(a, "--only");
         if (only != null) {
-            boolean seen = false;
-            for (var s : stages) if (s.id().equals(only)) { seen = true; break; }
-            if (!seen) { System.err.println("--only 指定的阶段不存在: " + only); return 2; }
-            for (var s : stages) if (!s.id().equals(only)) skip.add(s.id());
+            java.util.Set<String> onlyIds = new java.util.LinkedHashSet<>();
+            for (String s : only.split(",")) if (!s.trim().isEmpty()) onlyIds.add(s.trim());
+            java.util.Set<String> known = new java.util.LinkedHashSet<>();
+            for (var s : stages) known.add(s.id());
+            for (String id : onlyIds) {
+                if (!known.contains(id)) {
+                    System.err.println("--only 指定的阶段不存在: " + id + "（已有阶段: " + String.join(",", known) + "）");
+                    return 2;
+                }
+            }
+            for (var s : stages) if (!onlyIds.contains(s.id())) skip.add(s.id());
         }
         // --dry-run：零副作用演练（flow-run 取优移植）——必须在建 runDir 之前做：
         // 不碰 runsDir、不建 runDir、不写台账，只验证动作已注册 + waits 引用存在，并打印计划。

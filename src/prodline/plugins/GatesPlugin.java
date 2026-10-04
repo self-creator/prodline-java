@@ -5,6 +5,7 @@ import prodline.kernel.CapabilityContext;
 import prodline.util.Json;
 import prodline.util.Proc;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -33,7 +34,265 @@ public final class GatesPlugin implements Capability {
         ctx.registerAction("gates.referenceGraph", ReferenceGraph::check);
         ctx.registerAction("gates.storyboard", StoryboardGate::check);
         ctx.registerAction("gates.requires", GatesPlugin::requires);
+        ctx.registerAction("gates.novelConsistency", GatesPlugin::novelConsistency);
+        // 2026-10-04 全量搬迁补齐：七阶段工作流门禁（旧协议 stage-gates 的 11 条规则型门禁）
+        // 判据全在脚本侧，系统侧只做「参数透传 + 退出码判 PASS/FAIL + 留痕」。
+        ctx.registerAction("gates.aiFlavor", a -> gateByName("aiFlavor", a));
+        ctx.registerAction("gates.delivery", a -> gateByName("delivery", a));
+        ctx.registerAction("gates.editing", a -> gateByName("editing", a));
+        ctx.registerAction("gates.film", a -> gateByName("film", a));
+        ctx.registerAction("gates.originality", a -> gateByName("originality", a));
+        ctx.registerAction("gates.prompt", a -> gateByName("prompt", a));
+        ctx.registerAction("gates.refset", a -> gateByName("refset", a));
+        ctx.registerAction("gates.scene", a -> gateByName("scene", a));
+        ctx.registerAction("gates.seam", a -> gateByName("seam", a));
+        ctx.registerAction("gates.style", a -> gateByName("style", a));
+        ctx.registerAction("gates.text", a -> gateByName("text", a));
+        ctx.registerAction("gates.styleSheet", a -> gateByName("styleSheet", a));
     }
+
+    /** 按名派发（自检也可直接调用，保证"注册了什么"与"验了什么"是同一条路径）。 */
+    public static Capability.ActionResult gateByName(String gate, Map<String, Object> args) {
+        return switch (gate) {
+            case "aiFlavor" -> gate(args, "gate_ai_flavor.py", SPEC_AI_FLAVOR, "AI 味体检不通过");
+            case "delivery" -> gate(args, "gate_delivery.py", SPEC_DELIVERY, "交付校验不通过");
+            case "editing" -> gate(args, "gate_editing.py", SPEC_EDITING, "剪辑/剧本对账不通过");
+            case "film" -> gate(args, "gate_film.py", SPEC_FILM, "成片门禁不通过");
+            case "originality" -> gate(args, "gate_originality.py", SPEC_ORIGINALITY, "原创性校验不通过");
+            case "prompt" -> gate(args, "gate_prompt.py", SPEC_PROMPT, "提示词体检不通过");
+            case "refset" -> gate(args, "gate_refset.py", SPEC_REFSET, "参考集体检不通过");
+            case "scene" -> gate(args, "gate_scene.py", SPEC_SCENE, "场景一致性不通过");
+            case "seam" -> gate(args, "gate_seam.py", SPEC_SEAM, "接缝体检不通过");
+            case "style" -> gate(args, "gate_style.py", SPEC_STYLE, "画风台账校验不通过");
+            case "text" -> gate(args, "gate_text.py", SPEC_TEXT, "文本结构门禁不通过");
+            case "styleSheet" -> gate(args, "_style_sheet.py", SPEC_STYLE_SHEET, "画风基线台账重算失败");
+            default -> Capability.ActionResult.fail(Map.of("why", "未知门禁: " + gate));
+        };
+    }
+
+    /** 按名取命令行（自检用）。 */
+    public static List<String> gateCommandByName(String gate, Map<String, Object> args) {
+        return switch (gate) {
+            case "aiFlavor" -> ScriptBridge.cmd(args, "gate_ai_flavor.py", SPEC_AI_FLAVOR);
+            case "delivery" -> ScriptBridge.cmd(args, "gate_delivery.py", SPEC_DELIVERY);
+            case "editing" -> ScriptBridge.cmd(args, "gate_editing.py", SPEC_EDITING);
+            case "film" -> ScriptBridge.cmd(args, "gate_film.py", SPEC_FILM);
+            case "originality" -> ScriptBridge.cmd(args, "gate_originality.py", SPEC_ORIGINALITY);
+            case "prompt" -> ScriptBridge.cmd(args, "gate_prompt.py", SPEC_PROMPT);
+            case "refset" -> ScriptBridge.cmd(args, "gate_refset.py", SPEC_REFSET);
+            case "scene" -> ScriptBridge.cmd(args, "gate_scene.py", SPEC_SCENE);
+            case "seam" -> ScriptBridge.cmd(args, "gate_seam.py", SPEC_SEAM);
+            case "style" -> ScriptBridge.cmd(args, "gate_style.py", SPEC_STYLE);
+            case "text" -> ScriptBridge.cmd(args, "gate_text.py", SPEC_TEXT);
+            case "styleSheet" -> ScriptBridge.cmd(args, "_style_sheet.py", SPEC_STYLE_SHEET);
+            default -> List.of();
+        };
+    }
+
+    // ── 七阶段门禁（规则型，判据在脚本侧）────────────────────────────────────
+    // 统一入口：缺必填入参即 FAIL（不带着空值跑出个假 PASS），非零退出即 FAIL。
+    private static Capability.ActionResult gate(Map<String, Object> args, String script,
+                                                String[][] spec, String why) {
+        Map<String, Object> d = new LinkedHashMap<>();
+        for (String[] row : spec) {
+            boolean reqFile = "R".equals(row[2]);       // R = 必填且必须是已存在的文件
+            boolean reqVal = "r".equals(row[2]);        // r = 必填字符串（未必是文件）
+            if (!reqFile && !reqVal) continue;
+            String v = Json.strOr(args, row[0], null);
+            if (v == null || v.isEmpty()) {
+                d.put("why", script + " 缺少必填参数 " + row[0]);
+                return Capability.ActionResult.fail(d);
+            }
+            if (reqFile && !Files.isRegularFile(Path.of(v))) {
+                d.put("why", script + " 的 " + row[0] + " 不存在：" + v);
+                return Capability.ActionResult.fail(d);
+            }
+        }
+        return ScriptBridge.run(args, script, spec, 1800, why);
+    }
+
+    /** 构造门禁命令行（自检用：验证参数原样透传；命令拼装不得有隐式改写）。 */
+    public static List<String> gateCommand(Map<String, Object> args, String script, String[][] spec) {
+        return ScriptBridge.cmd(args, script, spec);
+    }
+
+    // kind "R" = 必填字符串（有值才传，且上面已校验存在）
+    static final String[][] SPEC_AI_FLAVOR = {
+            {"script", "--script", "R"}, {"boards", "--boards", "s"}, {"dialogue", "--dialogue", "s"},
+            {"ep", "--ep", "I", "1"}, {"outdir", "--outdir", "s"}, {"strict", "--strict", "b"},
+    };
+    static final String[][] SPEC_DELIVERY = {
+            {"pack", "--pack", "R"}, {"ep", "--ep", "r"}, {"filmGate", "--film-gate", "s"}, {"json", "--json", "b"},
+    };
+    static final String[][] SPEC_EDITING = {
+            {"script", "--script", "R"}, {"boards", "--boards", "s"}, {"ep", "--ep", "I", "1"},
+            {"outdir", "--outdir", "s"}, {"boardOnly", "--board-only", "b"},
+    };
+    static final String[][] SPEC_FILM = {
+            {"film", "--film", "R"}, {"subs", "--subs", "s"}, {"dialogue", "--dialogue", "s"},
+            {"expectDur", "--expect-dur", "f"}, {"ep", "--ep", "I", "1"},
+            {"declaredStills", "--declared-stills", "s"}, {"stillsFile", "--stills-file", "s"},
+            {"script", "--script", "s"}, {"outdir", "--outdir", "s"},
+    };
+    static final String[][] SPEC_ORIGINALITY = {
+            {"provenance", "--provenance", "s"}, {"root", "--root", "s"}, {"outdir", "--outdir", "s"},
+    };
+    static final String[][] SPEC_PROMPT = {
+            {"queue", "--queue", "R"}, {"script", "--script", "s"}, {"styleHint", "--style-hint", "s"},
+            {"json", "--json", "b"},
+    };
+    static final String[][] SPEC_REFSET = {
+            {"calib", "--calib", "b"}, {"char", "--char", "s"}, {"json", "--json", "s"},
+    };
+    static final String[][] SPEC_SCENE = {
+            {"boards", "--boards", "R"}, {"shotsDir", "--shots-dir", "s"}, {"segList", "--seg-list", "s"},
+            {"ep", "--ep", "i"}, {"json", "--json", "s"},
+    };
+    static final String[][] SPEC_SEAM = {
+            {"ep", "--ep", "r"}, {"shotsDir", "--shots-dir", "s"}, {"jsonDir", "--json-dir", "s"},
+            {"strict", "--strict", "b"}, {"types", "--types", "s"}, {"queue", "--queue", "s"},
+    };
+    static final String[][] SPEC_STYLE = {
+            {"ep", "--ep", "I", "1"}, {"ledger", "--ledger", "s"}, {"jsonDir", "--json-dir", "s"},
+            {"strict", "--strict", "b"}, {"sheet", "--sheet", "b"}, {"confirm", "--confirm", "P"},
+            {"slots", "--slots", "s"}, {"noStats", "--no-stats", "b"},
+    };
+    static final String[][] SPEC_TEXT = {
+            {"script", "--script", "R"}, {"boards", "--boards", "s"}, {"dialogue", "--dialogue", "s"},
+            {"ep", "--ep", "I", "1"}, {"maxChars", "--max-chars", "i"}, {"maxOnscreen", "--max-onscreen", "i"},
+            {"outdir", "--outdir", "s"},
+    };
+    static final String[][] SPEC_STYLE_SHEET = {
+            {"ep", "--ep", "S", "1"}, {"shots", "--shots", "L"}, {"out", "--out", "s"},
+            {"at", "--at", "F", "0.5"}, {"cols", "--cols", "I", "2"},
+    };
+
+    // ── gates.novelConsistency 小说↔分镜内容一致性门禁（2026-10-03 用户令：分镜写完必须复检） ──
+    // args: {
+    //   textDir      小说正文目录；novelFiles: [文件名,...] 本集依据的章节文件（支持 @paths）
+    //   storyboard   分镜 JSON 路径（v1: shots[]{visual,narration} + chars{key:形态描述}）
+    //   charNames    {charKey: 小说用名}——分镜角色键到小说人名的映射（缺省用 key 原样）
+    //   anchors      [关键设定锚点词,...]——双向核对：须在小说与分镜(visual+narration)中同时出现
+    //   narrationMinRatio    逐镜 narration 逐字命中小说的最低比例，低于 → WARN（默认 0.5；改写合法，留痕）
+    //   requireNarrationMatch true → 命中率不足升 FAIL
+    // }
+    // FAIL：角色用名未在小说出现 / 锚点在小说无分镜（漏出镜）/ 锚点在分镜无小说（凭空发明）/ 文件缺失。
+    // WARN：narration 逐字命中率不足（写进 PASS 数据，不拦——分镜台词允许改写）。
+    public static Capability.ActionResult novelConsistency(Map<String, Object> args) {
+        String textDir = Json.str(args, "textDir");
+        String sbPath = Json.str(args, "storyboard");
+        Path td = Path.of(textDir);
+        if (!Files.isDirectory(td)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + textDir));
+        List<String> novelFiles = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "novelFiles")) novelFiles.add(String.valueOf(o));
+        if (novelFiles.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "novelFiles 未配置——必须显式声明本集依据的章节文件"));
+        List<Path> nf = new ArrayList<>();
+        for (String f : novelFiles) {
+            Path p = Path.of(f);
+            if (!p.isAbsolute()) p = td.resolve(f);
+            if (!Files.isRegularFile(p)) return Capability.ActionResult.fail(Map.of("why", "小说章节文件不存在: " + p));
+            nf.add(p);
+        }
+        Path sb = Path.of(sbPath);
+        if (!Files.isRegularFile(sb)) return Capability.ActionResult.fail(Map.of("why", "storyboard 不存在: " + sbPath));
+        try {
+            StringBuilder novel = new StringBuilder();
+            for (Path p : nf) novel.append(Files.readString(p, StandardCharsets.UTF_8));
+            String nt = novel.toString();
+            Map<String, Object> sj = Json.parseObj(Files.readString(sb, StandardCharsets.UTF_8));
+            StringBuilder sbText = new StringBuilder();
+            int shots = 0;
+            if (sj.get("shots") instanceof List<?> sl) {
+                shots = sl.size();
+                for (Object o : sl) {
+                    if (!(o instanceof Map)) continue;
+                    Map<?, ?> m = (Map<?, ?>) o;
+                    for (String k : new String[]{"visual", "narration"})
+                        if (m.get(k) != null) sbText.append(m.get(k)).append('\n');
+                }
+            }
+            if (shots == 0) return Capability.ActionResult.fail(Map.of("why", "分镜 shots 为空"));
+            String sbt = sbText.toString();
+
+            List<String> bad = new ArrayList<>();
+            List<String> warns = new ArrayList<>();
+            // ① 角色用名必须在小说出现
+            int charsChecked = 0;
+            Map<String, Object> names = args.get("charNames") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+            if (sj.get("chars") instanceof Map<?, ?> cm) {
+                for (Object ok : cm.keySet()) {
+                    String key = String.valueOf(ok);
+                    String nm = names.containsKey(key) ? String.valueOf(names.get(key)) : key;
+                    charsChecked++;
+                    if (!nt.contains(nm)) bad.add("分镜角色「" + key + "」（小说用名 " + nm + "）未在小说文本出现");
+                }
+            }
+            // ② 锚点双向核对
+            int anchorsOk = 0;
+            List<String> anchors = new ArrayList<>();
+            for (Object o : Json.arrOr(args, "anchors")) anchors.add(String.valueOf(o));
+            for (String a : anchors) {
+                boolean inNovel = nt.contains(a);
+                boolean inSb = sbt.contains(a);
+                if (inNovel && inSb) { anchorsOk++; continue; }
+                if (inNovel) bad.add("小说锚点未被分镜覆盖: " + a);
+                else bad.add("分镜锚点无小说出处: " + a);
+            }
+            // ③ narration 逐字命中率（≥8 字才算有效句）
+            int total = 0, hit = 0;
+            List<String> misses = new ArrayList<>();
+            if (sj.get("shots") instanceof List<?> sl) {
+                for (Object o : sl) {
+                    if (!(o instanceof Map)) continue;
+                    Object nv = ((Map<?, ?>) o).get("narration");
+                    if (nv == null) continue;
+                    String s = String.valueOf(nv).trim();
+                    if (s.length() < 8) continue;
+                    total++;
+                    if (nt.contains(s)) hit++;
+                    else misses.add(clipN(s));
+                }
+            }
+            double ratio = total == 0 ? 1.0 : (double) hit / total;
+            boolean requireMatch = Json.boolOr(args, "requireNarrationMatch", false);
+            double minR = narrationMinRatio(args);
+            if (total > 0 && ratio < minR) {
+                String msg = "narration 逐字命中率 " + String.format(java.util.Locale.ROOT, "%.0f%%", ratio * 100)
+                        + " < " + String.format(java.util.Locale.ROOT, "%.0f%%", minR * 100) + "，未命中例: " + String.join(" / ", misses);
+                if (requireMatch) bad.add(msg); else warns.add(msg);
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("shots", shots);
+            out.put("charsChecked", charsChecked);
+            out.put("anchorsChecked", anchors.size());
+            out.put("anchorsOk", anchorsOk);
+            out.put("narrationTotal", total);
+            out.put("narrationHit", hit);
+            out.put("novelFiles", novelFiles);
+            if (!bad.isEmpty()) {
+                out.put("violations", bad);
+                out.put("why", "小说↔分镜一致性未过（" + bad.size() + " 项）");
+                return Capability.ActionResult.fail(out);
+            }
+            if (!warns.isEmpty()) out.put("warns", warns);
+            out.put("note", "小说↔分镜一致性通过（角色 " + charsChecked + " / 锚点 " + anchorsOk + "/" + anchors.size()
+                    + " / narration 命中 " + hit + "/" + total + "）");
+            return Capability.ActionResult.pass(out);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
+        }
+    }
+
+    private static double narrationMinRatio(Map<String, Object> args) {
+        if (args.get("narrationMinRatio") instanceof Number n) return n.doubleValue();
+        try { return Double.parseDouble(String.valueOf(args.get("narrationMinRatio"))); }
+        catch (Exception e) { return 0.5; }
+    }
+
+    private static String clipN(String s) {
+        return s.length() > 30 ? s.substring(0, 30) + "…" : s;
+    }
+
 
     // ── gates.requires 内容包存在性检查（源自 prodline-capability flow-run "check" 阶段契约，取优移植） ──
     // args: { requires: [path, ...] }（支持 @paths.xxx 引用，引擎深替换）
