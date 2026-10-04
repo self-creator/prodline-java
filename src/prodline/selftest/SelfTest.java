@@ -43,7 +43,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 120;   // 改断言后按输出提示同步改
+    private static final int EXPECTED_CHECKS = 128;   // 改断言后按输出提示同步改
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -97,6 +97,7 @@ public final class SelfTest {
             t43_flowDeadLinkSentinel();
             t44_standardFlowLintAll();
             t45_runGovernance();
+            t46_gpuIdleGuard();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -263,6 +264,115 @@ public final class SelfTest {
                     RunRegistry.ensureGate(RunRegistry.RUNNING, true) == 2
                             && RunRegistry.ensureGate(RunRegistry.FAILED, true) == 3, null);
         } finally {
+            try (Stream<Path> w = Files.walk(root)) {
+                w.sorted((x, y) -> y.toString().compareTo(x.toString())).forEach(f -> f.toFile().delete());
+            } catch (Exception ignore) { /* 夹具清理失败不遮蔽断言结果 */ }
+        }
+    }
+
+    // ── T46 GPU 空转守卫（gpuIdleGuard：红灯超时 × 无活跃 run × 队列非空，三判据全过才动手）──
+    // 起因 2026-10-05：v41 红灯后旧口径遗留任务在 ComfyUI 里 LoRA 错误循环空烧 2.8h——
+    // 守卫的三条判据每一条都在防误伤（多项目共用 ComfyUI），必须逐条钉死。
+    private static void t46mkRun(Path runs, String id, String json) throws Exception {
+        Path d = Files.createDirectories(runs.resolve(id));
+        Files.writeString(d.resolve("run.json"), json, StandardCharsets.UTF_8);
+    }
+
+    private static void t46_gpuIdleGuard() throws Exception {
+        Path root = Files.createTempDirectory("t46_guard");
+        // mock ComfyUI：/queue GET 按 queueN 返回 running+pending 共 n 条；POST 记进 hits
+        com.sun.net.httpserver.HttpServer srv =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress(0), 0);
+        java.util.List<String> hits = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger queueN = new java.util.concurrent.atomic.AtomicInteger(0);
+        srv.createContext("/queue", ex -> {
+            byte[] b;
+            if ("GET".equals(ex.getRequestMethod())) {
+                int n = queueN.get();
+                StringBuilder sb = new StringBuilder("{\"queue_running\":[");
+                if (n > 0) sb.append("{\"x\":1}");
+                sb.append("],\"queue_pending\":[");
+                for (int i = 1; i < n; i++) sb.append("{\"x\":1},");
+                if (n > 1) sb.setLength(sb.length() - 1);
+                sb.append("]}");
+                b = sb.toString().getBytes(StandardCharsets.UTF_8);
+            } else {
+                hits.add("POST /queue " + new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                b = "{}".getBytes(StandardCharsets.UTF_8);
+            }
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
+        srv.createContext("/interrupt", ex -> {
+            hits.add("POST /interrupt");
+            byte[] b = "{}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
+        srv.start();
+        String comfy = "http://127.0.0.1:" + srv.getAddress().getPort();
+        java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+        Path runs = root.resolve("runs");
+        try {
+            // ① 空 runsRoot：无 FAILED run → 守卫待命
+            var v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+            check("T46 守卫: 无 FAILED run → 待命不动", !v.triggered() && v.reason().contains("待命"), v.reason());
+
+            // ② FAILED run 但时间戳损坏 → 不当红灯证据（宁可不动 GPU，也不凭坏数据动手）
+            t46mkRun(runs, "20261005-010000-bad",
+                    "{\"runId\":\"bad\",\"status\":\"FAILED\",\"endedAt\":\"not-a-time\"}");
+            v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+            check("T46 守卫: 坏时间戳不算红灯证据", !v.triggered() && v.reason().contains("待命"), v.reason());
+
+            // ③ 红灯 5 分钟（未超 30 分钟时限）+ 队列有活 → 不动手
+            t46mkRun(runs, "20261005-020000-red2",
+                    "{\"runId\":\"red2\",\"status\":\"FAILED\",\"endedAt\":\"" + java.time.Instant.now().minusSeconds(300) + "\"}");
+            queueN.set(2);
+            v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+            check("T46 守卫: 红灯未超时限 → 不动手", !v.triggered() && v.reason().contains("未超时限"), v.reason());
+
+            // ④ 红灯 60 分钟（超时）但队列已空 → 不动手（没东西可清）
+            t46mkRun(runs, "20261005-030000-red1",
+                    "{\"runId\":\"red1\",\"status\":\"FAILED\",\"endedAt\":\"" + java.time.Instant.now().minusSeconds(3600) + "\"}");
+            queueN.set(0);
+            v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+            check("T46 守卫: 红灯超时但队列已空 → 不动手", !v.triggered() && v.reason().contains("队列已空"), v.reason());
+
+            // ⑤ 红灯超时 + 有 RUNNING run 锁被持（同 JVM 重叠 → 判不了）→ 保守不动 GPU
+            t46mkRun(runs, "20261005-040000-live1", "{\"runId\":\"live1\",\"status\":\"RUNNING\"}");
+            queueN.set(2);
+            Path liveDir = runs.resolve("20261005-040000-live1");
+            try (var ch = java.nio.channels.FileChannel.open(liveDir.resolve("run.lock"),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+                var lk = ch.tryLock();
+                if (lk != null) {
+                    v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+                    check("T46 守卫: 活跃 run 锁判不了 → 保守不动 GPU",
+                            !v.triggered() && v.reason().contains("保守不动"), v.reason());
+                    lk.release();
+                    // ⑥ 锁释放后 RUNNING=死残留（进程死 OS 自动放锁）→ 不再挡守卫；
+                    //    红灯超时 + 无活跃 + 队列非空 → 三判据全过 → 动手 interrupt + clear
+                    hits.clear();
+                    v = RunRegistry.gpuIdleGuard(runs, comfy, 30, http);
+                    check("T46 守卫: 超时+死残留+队列非空 → 动手",
+                            v.triggered(), v.reason());
+                    check("T46 守卫: 动手即收到 /interrupt 与 /queue clear",
+                            hits.stream().anyMatch(h -> h.contains("/interrupt"))
+                                    && hits.stream().anyMatch(h -> h.contains("/queue") && h.contains("clear")),
+                            String.valueOf(hits));
+                } else {
+                    check("T46 守卫: 夹具自持锁失败（环境异常）", false, "tryLock=null");
+                }
+            }
+
+            // ⑦ 无 comfyUrl → 守卫不适用（陪跑无 ComfyUI 的工单不该报错）
+            v = RunRegistry.gpuIdleGuard(runs, "", 30, http);
+            check("T46 守卫: 无 comfyUrl → 不适用不报错", !v.triggered() && v.reason().contains("不适用"), v.reason());
+        } finally {
+            srv.stop(0);
             try (Stream<Path> w = Files.walk(root)) {
                 w.sorted((x, y) -> y.toString().compareTo(x.toString())).forEach(f -> f.toFile().delete());
             } catch (Exception ignore) { /* 夹具清理失败不遮蔽断言结果 */ }

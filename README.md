@@ -140,7 +140,8 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 2. 挂任务/改任务：往 `watch-plan.local.txt` 追加一行 profile **绝对路径**（agent 可直接写；该文件是运行时挂单，git-ignored 不入库，协议仓库保持零盘符/零项目名）→ 哨兵 10 分钟内自取，全程无按钮。首次使用从模板 `watch-plan.txt` 复制一份即可；local 文件不存在 = 空工单，哨兵秒退（安全缺省）；
 3. 语义：`watch --ensure --plan` 是**短命哨兵**——扫工单，有「未完成 run 且锁空闲」才拉起 `run --continue` 陪跑，处理完即退出；**没任务秒退，绝不空转常驻**；锁是 OS 级文件锁（进程死自动释放），实例在跑绝不叠加；
 4. 红灯（FAILED）哨兵不自动重跑——修输入是人工领域，自动重跑=白烧 GPU；崩溃/断电/被杀 → 10 分钟内自动从断点接上（PASS 阶段不重出）；
-5. 自查托管是否生效：哨兵 java 进程的祖先链必须追到 `svchost.exe (Task Scheduler)`；日志在 `watch-task.log`。
+5. **GPU 空转守卫**（`--gpuIdleLimit 30`，0=禁用）：红灯 run 超时限后，若本 runsRoot 下**无任何活跃 run** 在等产出、而 ComfyUI 队列还有任务在烧 GPU（如 2026-10-05 v41 红灯后旧口径遗留任务 LoRA 错误循环空烧 2.8h）→ 哨兵自动 `interrupt`＋清 pending。三判据全过才动手：红灯超时×无活跃（锁判不了=保守不动）×队列非空；HTTP 异常一律按不触发下轮再试。守卫先于扫描执行（先清垃圾再拉续跑，避免新任务排在遗留垃圾后多空转一轮）；
+6. 自查托管是否生效：哨兵 java 进程的祖先链必须追到 `svchost.exe (Task Scheduler)`；日志在 `watch-task.log`。
 
 以子进程拉起 `run --continue`，按决策表自动处理：完成→收工；门禁红灯→转人工（重启不解决输入问题）；配置/用法错误→放弃；崩溃/锁占用→间隔后自动重启（有额度上限）。设计参照（GitHub 调研，2026-10-04 查证）：conductor-oss（32.2k★，Apache-2.0，持久化编排：状态在盘上、进程可丢弃）、PowerJob（7.8k★，Apache-2.0，DAG 失败节点重跑）、xxl-job（30.6k★，GPL-3.0，心跳/故障转移思想参考、代码不可采）。
 

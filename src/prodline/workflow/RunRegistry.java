@@ -2,6 +2,7 @@ package prodline.workflow;
 
 import prodline.util.Json;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -274,5 +275,114 @@ public final class RunRegistry {
         cmd.add(profilePath);
         cmd.add("--continue");
         return cmd;
+    }
+
+    // ── GPU 空转守卫（2026-10-05）─────────────────────────────────────────
+    // 起因：EP01 v41 红灯后，旧口径遗留任务卡死在 ComfyUI LoRA 错误循环里，
+    // GPU 100% 空烧 2.8h 零产出——红灯转人工 ≠ 允许 GPU 无主空转。
+
+    /** GPU 空转守卫的裁决：triggered=是否动手；reason=裁决原因（哨兵日志留痕用）。 */
+    public record IdleGuardVerdict(boolean triggered, String reason) {}
+
+    /**
+     * GPU 空转守卫：红灯 run 超时后，若 ComfyUI 队列还有任务在烧 GPU、而本 runsRoot 下
+     * <b>没有任何活跃 run</b> 在等产出 → 队列任务已无人消费 = 空转，自动 interrupt + 清 pending。
+     *
+     * <p>判据（三条全满足才动手，防误伤多项目共用 ComfyUI 的场景）：
+     * <ol>
+     *   <li>①红灯超时：runsRoot 下存在 status=FAILED 的 run，其 endedAt（缺失用 startedAt 兜底）
+     *       距今 &gt; {@code idleLimitMin} 分钟；</li>
+     *   <li>②全局无活跃：本 runsRoot 下所有 run 都不在活跃态——RUNNING 且锁被持 = 活跃；
+     *       RUNNING 且锁空闲 = 死残留（不算）；锁判不了 = <b>保守当活跃，绝不动 GPU</b>；</li>
+     *   <li>③队列非空：ComfyUI {@code /queue} 的 running+pending &gt; 0。</li>
+     * </ol>
+     * 动作：{@code POST /interrupt}（停当前）+ {@code POST /queue {"clear":true}}（清 pending）。
+     * ComfyUI 请求失败按「不触发」处理（网络抖动不该让哨兵崩，下轮再试）。
+     *
+     * @param runsRoot      工单 profile 的 runsDir（多项目共用一个 runsDir 时即全局判定）
+     * @param comfyUrl      profile 的 {@code comfyUrl}
+     * @param idleLimitMin  红灯超时限（分钟）
+     * @param http          共享 HttpClient（调用方持有，自检可注入）
+     * @return 裁决（是否动手 + 原因）
+     */
+    public static IdleGuardVerdict gpuIdleGuard(Path runsRoot, String comfyUrl, long idleLimitMin,
+                                                java.net.http.HttpClient http) {
+        if (comfyUrl == null || comfyUrl.isBlank()) {
+            return new IdleGuardVerdict(false, "无 comfyUrl，守卫不适用");
+        }
+        // ① 红灯超时
+        java.time.Instant now = java.time.Instant.now();
+        java.time.Instant redEnd = null;
+        String redRunId = null;
+        for (Path d : runDirs(runsRoot)) {
+            Map<String, Object> st = read(d);
+            if (st == null || !FAILED.equals(String.valueOf(st.get("status")))) continue;
+            Object tsObj = st.get("endedAt") != null ? st.get("endedAt") : st.get("startedAt");
+            java.time.Instant ts;
+            try {
+                ts = java.time.Instant.parse(String.valueOf(tsObj));
+            } catch (Exception e) {
+                continue; // 时间戳坏 → 不当红灯超时证据（宁可不动 GPU）
+            }
+            if (redEnd == null || ts.isBefore(redEnd)) { redEnd = ts; redRunId = String.valueOf(st.get("runId")); }
+        }
+        if (redEnd == null) return new IdleGuardVerdict(false, "无 FAILED run，守卫待命");
+        long idleMin = java.time.Duration.between(redEnd, now).toMinutes();
+        if (idleMin <= idleLimitMin) {
+            return new IdleGuardVerdict(false, "红灯未超时限（" + idleMin + "/" + idleLimitMin + " 分钟）");
+        }
+        // ② 全局无活跃 run
+        for (Path d : runDirs(runsRoot)) {
+            Map<String, Object> st = read(d);
+            if (st == null) continue;
+            if (!"RUNNING".equals(String.valueOf(st.get("status")))) continue;
+            Boolean free = probeLockFree(d);
+            if (free == null) {
+                return new IdleGuardVerdict(false, "有 run 锁状态判不了（" + d.getFileName() + "）→ 保守不动 GPU");
+            }
+            if (!free) {
+                return new IdleGuardVerdict(false, "有活跃 run（" + d.getFileName() + "）在等产出 → 不清队列");
+            }
+        }
+        // ③ ComfyUI 队列非空
+        int queueSize;
+        try {
+            var req = java.net.http.HttpRequest.newBuilder(URI.create(comfyUrl + "/queue"))
+                    .timeout(java.time.Duration.ofSeconds(8)).GET().build();
+            var resp = http.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+            Map<String, Object> q = Json.parseObj(resp.body());
+            queueSize = Json.arr(q, "queue_running").size() + Json.arr(q, "queue_pending").size();
+        } catch (Exception e) {
+            return new IdleGuardVerdict(false, "ComfyUI /queue 查询失败（下轮再试）: " + e.getMessage());
+        }
+        if (queueSize == 0) return new IdleGuardVerdict(false, "队列已空，无需清理");
+        // 动手：interrupt 停当前 + clear 清 pending
+        try {
+            http.send(java.net.http.HttpRequest.newBuilder(URI.create(comfyUrl + "/interrupt"))
+                            .timeout(java.time.Duration.ofSeconds(8)).POST(java.net.http.HttpRequest.BodyPublishers.noBody()).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            http.send(java.net.http.HttpRequest.newBuilder(URI.create(comfyUrl + "/queue"))
+                            .timeout(java.time.Duration.ofSeconds(8))
+                            .header("Content-Type", "application/json")
+                            .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"clear\":true}")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+        } catch (Exception e) {
+            return new IdleGuardVerdict(false, "清理请求失败（下轮再试）: " + e.getMessage());
+        }
+        return new IdleGuardVerdict(true, "红灯超时（" + redRunId + " 空转 " + idleMin
+                + " 分钟）+ 无活跃 run + 队列 " + queueSize + " 条 → 已 interrupt 并清 pending");
+    }
+
+    /** runsRoot 下的 run 目录（含 run.json 的），按名排序保证判定稳定。 */
+    private static List<Path> runDirs(Path runsRoot) {
+        if (runsRoot == null || !Files.isDirectory(runsRoot)) return List.of();
+        try (var ls = Files.list(runsRoot)) {
+            return ls.filter(Files::isDirectory)
+                    .filter(d -> Files.exists(d.resolve("run.json")))
+                    .sorted(java.util.Comparator.comparing(d -> d.getFileName().toString()))
+                    .toList();
+        } catch (Exception e) {
+            return List.of();
+        }
     }
 }

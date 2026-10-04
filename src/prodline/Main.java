@@ -822,6 +822,27 @@ public final class Main {
         }
         if (ensure) {
             // ── 哨兵模式：短命进程，扫工单 → 有活才干 → 干完即退出（自动销毁） ──
+            long gpuIdleLimit = longFlag(a, "--gpuIdleLimit", 30);   // 红灯超时限（分钟）；0=禁用守卫
+            java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+            // 守卫先于扫描：清掉红灯遗留的队列垃圾后，同轮就能把死残留续跑拉起（反序会让
+            // 续跑的新任务排在遗留垃圾后面，多空转一轮）
+            if (gpuIdleLimit > 0) {
+                java.util.LinkedHashSet<String> targets = new java.util.LinkedHashSet<>();
+                for (String pp : profiles) {
+                    try {
+                        Map<String, Object> prof = Json.parseObj(Files.readString(Path.of(pp), StandardCharsets.UTF_8));
+                        targets.add(Path.of(Json.strOr(prof, "runsDir", "runs")) + "|"
+                                + Json.strOr(prof, "comfyUrl", ""));
+                    } catch (Exception e) {
+                        System.err.println("[watch] ensure: " + pp + " 读取失败（守卫跳过该目标）: " + e.getMessage());
+                    }
+                }
+                for (String t : targets) {
+                    String[] parts = t.split("\\|", 2);
+                    var v = RunRegistry.gpuIdleGuard(Path.of(parts[0]), parts[1], gpuIdleLimit, http);
+                    System.out.println("[watch] ensure: GPU空转守卫 → " + (v.triggered() ? "已动手：" : "不动：") + v.reason());
+                }
+            }
             for (String pp : profiles) {
                 try {
                     Map<String, Object> prof = Json.parseObj(Files.readString(Path.of(pp), StandardCharsets.UTF_8));
@@ -844,7 +865,7 @@ public final class Main {
                         default -> {
                             System.out.println("[watch] ensure: 拉起续跑 " + pick.dir()
                                     + "（status=" + pick.status() + "）");
-                            watchOne(pp, maxRestarts, intervalSec);
+                            watchOne(pp, maxRestarts, intervalSec, true);
                         }
                     }
                 } catch (Exception e) {
@@ -858,13 +879,36 @@ public final class Main {
             System.err.println("[watch] 陪跑模式一次只带一个 --profile（多任务请用 --ensure --plan）");
             return 2;
         }
-        return watchOne(profiles.get(0), maxRestarts, intervalSec);
+        return watchOne(profiles.get(0), maxRestarts, intervalSec, false);
     }
 
-    /** 陪跑单元：前台坐进一个 run 里，按决策表重启直到终态/额度耗尽。任何分支都有终点，不空转。 */
-    private static int watchOne(String profilePath, int maxRestarts, long intervalSec) throws Exception {
+    /**
+     * 陪跑单元：前台坐进一个 run 里，按决策表重启直到终态/额度耗尽。任何分支都有终点，不空转。
+     * logToFile=true（哨兵 ensure 拉起）：子进程 stdout/stderr 合流落盘
+     * runsDir/_watch_&lt;profile名&gt;_&lt;时间戳&gt;.log —— 修复排查盲区：此前 inheritIO 把 run
+     * 输出吞进哨兵自己的控制台，计划任务宿主下无人可见（2026-10-05 排查 v41 死因时实证：
+     * gen 阶段 exit 1 的细节彻底丢失）。落盘初始化失败自动回退 inheritIO，不影响守护。
+     * logToFile=false（前台陪跑）：维持 inheritIO，终端直接可见。
+     */
+    private static int watchOne(String profilePath, int maxRestarts, long intervalSec, boolean logToFile) throws Exception {
         System.out.println("── watch 守护启动：最多重启 " + maxRestarts + " 次，重启间隔 " + intervalSec + "s ──");
         System.out.println("  策略: 完成→收工 | 门禁红灯→转人工(修输入) | 配置错误→放弃 | 崩溃/锁占用→自动续跑重启");
+        java.nio.file.Path runLog = null;
+        if (logToFile) {
+            try {
+                Map<String, Object> prof = Json.parseObj(Files.readString(Path.of(profilePath), StandardCharsets.UTF_8));
+                java.nio.file.Path runsDir = Path.of(Json.strOr(prof, "runsDir", "runs"));
+                Files.createDirectories(runsDir);
+                String base = Path.of(profilePath).getFileName().toString().replaceFirst("\\.json$", "");
+                runLog = runsDir.resolve("_watch_" + base + "_"
+                        + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                        + ".log");
+                System.out.println("[watch] 本轮 run 输出落盘: " + runLog);
+            } catch (Exception e) {
+                System.out.println("[watch] 日志落盘初始化失败（回退 inheritIO）: " + e.getMessage());
+                runLog = null;
+            }
+        }
         int attempt = 0;
         while (true) {
             attempt++;
@@ -872,7 +916,10 @@ public final class Main {
             List<String> cmd = RunRegistry.childRunCommand(profilePath);
             System.out.println("[watch] 第 " + attempt + " 次尝试（剩余重启额度 " + Math.max(restartsLeft, 0) + "）: "
                     + String.join(" ", cmd));
-            Process p = new ProcessBuilder(cmd).inheritIO().start();
+            Process p = (runLog != null)
+                    ? new ProcessBuilder(cmd).redirectErrorStream(true)
+                            .redirectOutput(ProcessBuilder.Redirect.appendTo(runLog.toFile())).start()
+                    : new ProcessBuilder(cmd).inheritIO().start();
             int rc = p.waitFor();
             int d = RunRegistry.watchDecision(rc, restartsLeft);
             String verdict = switch (d) {

@@ -12,6 +12,6 @@ if not exist "%JAVA_EXE%" (
   echo [sentinel] java.exe not found - set JAVA_HOME or edit this file.
   exit /b 1
 )
-"%JAVA_EXE%" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp out;lib\cordis4j-core-0.4.2.jar prodline.Main watch --ensure --plan watch-plan.local.txt >> watch-task.log 2>&1
+"%JAVA_EXE%" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp out;lib\cordis4j-core-0.4.2.jar prodline.Main watch --ensure --gpuIdleLimit 30 --plan watch-plan.local.txt >> watch-task.log 2>&1
 endlocal
 exit /b 0
