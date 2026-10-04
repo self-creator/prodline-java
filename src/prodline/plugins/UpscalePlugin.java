@@ -87,22 +87,48 @@ public final class UpscalePlugin implements Capability {
         Map<String, String> env = new LinkedHashMap<>();
         String projectRoot = Json.strOr(args, "projectRoot", null);
         if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        env.put("PYTHONUTF8", "1");        // 中文 Windows：脚本 print 非 GBK 字符会 UnicodeEncodeError
+        env.put("PYTHONIOENCODING", "utf-8");
+        long stallSec = Json.longOr(args, "stallSec", 1800);
         Proc.Out o = Proc.run(cmd, Path.of(Json.str(args, "pluginsDir")), env,
-                Json.longOr(args, "timeoutSec", 7200));
+                Json.longOr(args, "timeoutSec", 7200),
+                stallWatch(stallSec, "upscale.run " + out, Path.of(out).getParent(), Path.of(out)));
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stderrTail", o.tail(12));
+        d.put("stallSec", stallSec);
+        d.put("stderrTail", o.errTail(12));
+        d.put("stdoutTail", o.outTail(15));
         if (o.code() != 0) {
-            d.put("why", "超分失败（exit " + o.code() + "）——fail-closed：不静默退回插值放大，"
-                    + "宁可不出片也不交" + "“假高清”");
+            d.put("why", o.code() == -997
+                    ? "超分停滞（" + stallSec + "s 内产物没有任何推进）——已杀进程树"
+                    : "超分失败（exit " + o.code() + "）——fail-closed：不静默退回插值放大，"
+                      + "宁可不出片也不交" + "“假高清”");
             return Capability.ActionResult.fail(d);
         }
         if (!Files.isRegularFile(Path.of(out))) {
             d.put("why", "脚本返回 0 但没有产出文件：" + out);
             return Capability.ActionResult.fail(d);
         }
+        try {
+            if (Files.size(Path.of(out)) <= 0) {
+                d.put("why", "脚本返回 0 但产出文件是 0 字节：" + out);
+                return Capability.ActionResult.fail(d);
+            }
+        } catch (IOException e) {
+            d.put("why", "产出文件读不到大小：" + out + "（" + e + "）");
+            return Capability.ActionResult.fail(d);
+        }
         d.put("out", out);
         return Capability.ActionResult.pass(d);
+    }
+
+    /** 停滞观测（stallSec<=0 返回 null = 关闭，与旧行为一致）。 */
+    static Proc.StallWatch stallWatch(long stallSec, String label, Path... paths) {
+        if (stallSec <= 0) return null;
+        List<Path> ps = new ArrayList<>();
+        for (Path p : paths) if (p != null) ps.add(p);
+        if (ps.isEmpty()) return null;
+        return new Proc.StallWatch(ps, stallSec, label);
     }
 
     // ── upscale.srCheck：空放大检测（交付片缩回原始分辨率比 PSNR）──────────────
@@ -126,11 +152,16 @@ public final class UpscalePlugin implements Capability {
         Map<String, String> env = new LinkedHashMap<>();
         String projectRoot = Json.strOr(args, "projectRoot", null);
         if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
         Proc.Out o = Proc.run(cmd, Path.of(Json.str(args, "pluginsDir")), env,
                 Json.longOr(args, "timeoutSec", 1800));
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stdoutTail", o.tail(15));
+        // ★ 判据证据在 stdout（sr_check 的 PSNR 结论打在 stdout）：旧写法用 o.tail()，
+        //   只要脚本往 stderr 写一行，stdoutTail 就成了 stderr 的复制品，台账里"为什么 FAIL"缺失。
+        d.put("stdoutTail", o.outTail(15));
+        d.put("stderrTail", o.errTail(8));
         if (o.code() != 0) {
             d.put("why", "空放大检测判定不通过（exit " + o.code() + "）：放大后回缩与原片几乎无差 "
                     + "= 只是改了分辨率没加细节，属" + "“假高清”");
@@ -206,11 +237,14 @@ public final class UpscalePlugin implements Capability {
         Map<String, String> env = new LinkedHashMap<>();
         String projectRoot = Json.strOr(args, "projectRoot", null);
         if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
         Proc.Out o = Proc.run(cmd, Path.of(Json.str(args, "pluginsDir")), env,
                 Json.longOr(args, "timeoutSec", 1800));
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stdoutTail", o.tail(15));
+        d.put("stdoutTail", o.outTail(15));
+        d.put("stderrTail", o.errTail(8));
         if (o.code() != 0) {
             d.put("why", "闪烁检测不通过（exit " + o.code() + "）：超分引入了帧间抖动");
             return Capability.ActionResult.fail(d);
@@ -262,13 +296,55 @@ public final class UpscalePlugin implements Capability {
         Map<String, String> env = new LinkedHashMap<>();
         String projectRoot = Json.strOr(args, "projectRoot", null);
         if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
+        String finalDirS = Json.strOr(args, "finalDir", rawDir);
+        long stallSec = Json.longOr(args, "stallSec", 3600);
         Proc.Out o = Proc.run(cmd, Path.of(Json.str(args, "pluginsDir")), env,
-                Json.longOr(args, "timeoutSec", 14400));
+                Json.longOr(args, "timeoutSec", 14400),
+                stallWatch(stallSec, "upscale.postprocess " + finalDirS, Path.of(finalDirS)));
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stdoutTail", o.tail(15));
+        d.put("stallSec", stallSec);
+        d.put("stdoutTail", o.outTail(15));
+        d.put("stderrTail", o.errTail(8));
         if (o.code() != 0) {
-            d.put("why", "后处理串链失败（exit " + o.code() + "）");
+            d.put("why", o.code() == -997
+                    ? "后处理停滞（" + stallSec + "s 内交付目录没有任何推进）——已杀进程树"
+                    : "后处理串链失败（exit " + o.code() + "）");
+            return Capability.ActionResult.fail(d);
+        }
+        // ★ 2026-10-04：旧唯一判据是退出码，而脚本把"交付件已存在，跳过"计入 ok ⇒
+        //   exit 0 既可能是真做了 12 段，也可能是 12 段全跳过（零工作量），台账里连 ok/fail 计数都没有。
+        //   现在读机读摘要并断言"真做了活"：produced ≥ 1 且 produced+skipped+failed == segments。
+        Map<String, Object> sum = ScriptBridge.summary(o.out(), "postprocess");
+        if (sum == null) {
+            d.put("why", "脚本没有输出机读摘要（[postprocess] SUMMARY {...}）——无法核对'到底做了几段'，"
+                    + "只判退出码会把'全部跳过、零工作量'记成 PASS，不许静默放行");
+            return Capability.ActionResult.fail(d);
+        }
+        long segments = Json.longOr(sum, "segments", -1);
+        long produced = Json.longOr(sum, "produced", -1);
+        long skipped = Json.longOr(sum, "skipped", -1);
+        long rebuilt = Json.longOr(sum, "rebuilt", 0);
+        long failed = Json.longOr(sum, "failed", -1);
+        d.put("segments", segments);
+        d.put("produced", produced);      // 真跑了全链路的段数
+        d.put("skipped", skipped);        // 交付件体检通过、跳过的段数
+        d.put("rebuilt", rebuilt);        // 旧交付件体检不过、重做的段数
+        d.put("failed", failed);
+        if (segments < 0 || produced < 0 || skipped < 0 || failed < 0) {
+            d.put("why", "机读摘要缺字段：" + sum);
+            return Capability.ActionResult.fail(d);
+        }
+        if (produced + skipped + failed != segments) {
+            d.put("why", "后处理账目不平：produced+skipped+failed = " + (produced + skipped + failed)
+                    + " ≠ segments = " + segments + "（有段没被统计）");
+            return Capability.ActionResult.fail(d);
+        }
+        if (produced == 0) {
+            d.put("why", "后处理一段都没真做（produced=0，segments=" + segments + "，skipped=" + skipped
+                    + "）—— 零工作量不是成功");
             return Capability.ActionResult.fail(d);
         }
         return Capability.ActionResult.pass(d);

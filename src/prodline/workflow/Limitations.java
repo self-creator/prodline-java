@@ -76,36 +76,48 @@ public final class Limitations {
         return out;
     }
 
-    /** 曾 FAIL 而最后状态为 PASS 的 stage（重跑覆盖）——显式声明，不留静默洗白（V2 复检 DeepSeek）。 */
+    /** 曾 FAIL/ERROR 而最后状态为 PASS 的 stage（重跑覆盖）——显式声明，不留静默洗白（V2 复检 DeepSeek）。
+     *
+     *  <p>⚠ 为什么 ERROR 必须同罪（清单第 7 条）：WorkflowEngine 把 <code>FAIL</code> **和**
+     *  <code>ERROR</code> 都写进台账，而 ERROR 更可疑（action 抛异常 / action 未注册）。
+     *  只记 FAIL 会漏判「抛异常后重跑 PASS」——那正是"覆盖式通过"里最该拦的一种。 */
     public static List<String> failOverridden(Ledger ledger, String runId) {
         List<String> out = new ArrayList<>();
-        Map<String, Boolean> sawFail = new LinkedHashMap<>();
+        Map<String, Boolean> sawBad = new LinkedHashMap<>();
         Map<String, String> last = new LinkedHashMap<>();
         for (var row : ledger.read().rows()) {
             if (!"result".equals(String.valueOf(row.get("kind")))) continue;
             if (!runId.equals(String.valueOf(row.get("runId")))) continue;
             String st = String.valueOf(row.get("stage"));
             String status = String.valueOf(row.get("status"));
-            if ("FAIL".equals(status)) sawFail.put(st, true);
+            if ("FAIL".equals(status) || "ERROR".equals(status)) sawBad.put(st, true);
             last.put(st, status);
         }
-        for (var e : sawFail.entrySet()) {
+        for (var e : sawBad.entrySet()) {
             if ("PASS".equals(last.get(e.getKey()))) out.add(e.getKey());
         }
         return out;
     }
 
-    /** 从台账行抽取各 stage 最新 data。 */
+    /** 从台账行抽取各 stage 最新 data。
+     *
+     *  <p>⚠ 必须与状态表同一口径（清单第 6 条）：状态表走 <code>Ledger.lastStatuses</code>
+     *  （assumed-pass 重述不得覆盖真实 PASS），若这里按文件顺序取最后一条 data，
+     *  就会出现"状态是 PASS、却挂着 assumed-pass 那一行的 why"的错配 ——
+     *  limitations 与实际结论互相打脸。故只接受「与聚合结论同状态」的行。 */
     public static Map<String, Map<String, Object>> dataByStage(Ledger ledger, String runId) {
+        Map<String, String> agg = ledger.lastStatuses(runId);   // 与 verify / board / resume 同一份聚合
         Map<String, Map<String, Object>> m = new LinkedHashMap<>();
         var r = ledger.read();
         for (Map<String, Object> row : r.rows()) {
             if (!"result".equals(String.valueOf(row.get("kind")))) continue;
             if (!runId.equals(String.valueOf(row.get("runId")))) continue;
+            String stage = String.valueOf(row.get("stage"));
+            if (!String.valueOf(row.get("status")).equals(agg.get(stage))) continue;
             if (row.get("data") instanceof Map<?, ?> d) {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> dm = (Map<String, Object>) d;
-                m.put(String.valueOf(row.get("stage")), dm);
+                m.put(stage, dm);
             }
         }
         return m;

@@ -43,7 +43,11 @@ public final class ScaffoldPlugin implements Capability {
 
     // ── 目录树 ─────────────────────────────────────────────────────────────
     public static Capability.ActionResult dirs(Map<String, Object> args) {
-        Path root = Path.of(Json.str(args, "projectRoot"));
+        String rootArg = Json.strOr(args, "projectRoot", null);
+        if (rootArg == null || rootArg.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 projectRoot"));
+        }
+        Path root = Path.of(rootArg);
         List<String> created = new ArrayList<>(), existing = new ArrayList<>();
         List<String> all = new ArrayList<>(List.of(ACCEPT_DIRS));
         for (String d : RUNTIME_DIRS) all.add(d);
@@ -68,9 +72,14 @@ public final class ScaffoldPlugin implements Capability {
     // ── 守护三件套 ──────────────────────────────────────────────────────────
     // args: { projectRoot, repo, slug }
     public static Capability.ActionResult keeper(Map<String, Object> args) {
-        Path root = Path.of(Json.str(args, "projectRoot"));
-        Path repo = Path.of(Json.str(args, "repo"));
-        String slug = Json.str(args, "slug");
+        String rootArg = Json.strOr(args, "projectRoot", null);
+        String repoArg = Json.strOr(args, "repo", null);
+        String slug = Json.strOr(args, "slug", null);
+        if (rootArg == null || rootArg.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 projectRoot"));
+        if (repoArg == null || repoArg.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 repo"));
+        if (slug == null || slug.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 slug"));
+        Path root = Path.of(rootArg);
+        Path repo = Path.of(repoArg);
         if (!slug.matches("[a-zA-Z0-9_-]+")) {
             return Capability.ActionResult.fail(Map.of("why",
                     "slug 必须纯 ASCII 字母/数字/下划线/连字符（schtasks /TR GBK 坑）: " + slug));
@@ -109,7 +118,22 @@ public final class ScaffoldPlugin implements Capability {
             return Capability.ActionResult.fail(Map.of("why", "副本复制失败: " + e));
         }
         d.put("replica", replica.toString());
-        d.put("md5一致", md5(launcher).equals(md5(replica)));
+        // 副本一致性是**恢复凭据**：不一致时 keeper 的 --status 会报"副本不一致"并 rc=1。
+        // 旧实现只是把布尔塞进数据、PASS 不看它 ⇒ 副本字节不同也照旧返回 0（自报 md5 却没人判）；
+        // 且两边都读不到时 ""=="" → "md5一致": true（假绿）。现在：读不到=null → FAIL，不一致 → FAIL。
+        String ml = md5(launcher);
+        String mr = md5(replica);
+        if (ml == null || mr == null) {
+            d.put("md5一致", null);
+            d.put("why", "副本一致性**无法判定**（md5 读文件失败）: " + (ml == null ? launcher : replica));
+            return Capability.ActionResult.fail(d);
+        }
+        boolean same = ml.equals(mr);
+        d.put("md5一致", same);
+        if (!same) {
+            d.put("why", "副本字节不一致（恢复凭据失效，keeper --status 会 rc=1）: " + launcher + " <> " + replica);
+            return Capability.ActionResult.fail(d);
+        }
         d.put("next", "双击/执行 install_task_" + slug + ".cmd 装计划任务（10 分钟巡检）");
         return Capability.ActionResult.pass(d);
     }
@@ -124,6 +148,7 @@ public final class ScaffoldPlugin implements Capability {
         }
     }
 
+    /** 失败返回 null（不是空串）——空串会让"两边都读不到"退化成"md5 相等"的假绿。 */
     private static String md5(Path p) {
         try {
             MessageDigest md = MessageDigest.getInstance("MD5");
@@ -132,7 +157,7 @@ public final class ScaffoldPlugin implements Capability {
             for (byte x : md.digest()) b.append(String.format("%02x", x));
             return b.toString();
         } catch (Exception e) {
-            return "";
+            return null;
         }
     }
 
@@ -149,6 +174,14 @@ public final class ScaffoldPlugin implements Capability {
 
             import argparse, hashlib, json, sys, time, urllib.request
             from pathlib import Path
+
+            # 中文 Windows 控制台默认 cp936：print 里出现 ✗/⚠ 这类字符会 UnicodeEncodeError 直接崩
+            # （keeper 由计划任务/InfraOps 直接跑，不经过 launcher 里那套 stdio 重配）→ 这里自己重配。
+            for _s in (sys.stdout, sys.stderr):
+                try:
+                    _s.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    pass
 
             LINE = Path(__file__).resolve().parent
             PROJECT = LINE.parent
@@ -241,6 +274,14 @@ public final class ScaffoldPlugin implements Capability {
                     print("✗ 副本不一致（恢复凭据失效）", file=sys.stderr)
                     return 1
                 return 0
+
+            # 直接当脚本跑时的入口：InfraOpsPlugin（infra.status/ensure/dryRun）就是
+            # `python _restart_service.py --status` 这样**不经 boot.py** 调它的——
+            # 没有这一行，python 只会定义 main() 后退出 0：门禁看到 rc=0 判 PASS，
+            # 而体检/自愈其实什么都没做（"返回成功但事没发生"，本项目最贵的一类事故）。
+            # 经 boot.py 以 importlib 加载时 __name__ != "__main__"，本块不会执行，互不影响。
+            if __name__ == "__main__":
+                sys.exit(main())
             """;
 
     static final String LAUNCHER_TEMPLATE = """

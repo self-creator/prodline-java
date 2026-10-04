@@ -94,7 +94,15 @@ public final class EditPlugin implements Capability {
                 int us = mid.indexOf('_');
                 String num = us >= 0 ? mid.substring(0, us) : mid;
                 if (num.isEmpty() || !num.chars().allMatch(Character::isDigit)) return;
-                found.putIfAbsent(Integer.parseInt(num), f);
+                Path prev = found.putIfAbsent(Integer.parseInt(num), f);
+                // ★ 2026-10-04：同号多文件（sr01_00001.mp4 与 sr01_00002.mp4 都解析成镜号 1）
+                //   旧行为是 putIfAbsent 保留 **Files.list 枚举顺序里的第一个** —— 选择不确定，
+                //   可能拿旧 take 出片而全链 PASS。同号多文件一律 FAIL，要求人工清理。
+                if (prev != null) {
+                    errors.add("镜号 " + num + " 在 clipsDir 里有多个候选文件："
+                            + prev.getFileName() + " / " + f.getFileName()
+                            + "（同号多文件会让选片不确定：可能拿旧 take 出片而全链 PASS）→ 请人工清理只留一个");
+                }
             });
         } catch (Exception e) {
             errors.add("clipsDir 读取失败: " + e);
@@ -182,23 +190,53 @@ public final class EditPlugin implements Capability {
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-an", nosound.toString()));
         Proc.Out o1 = Proc.run(cmd, null, null, 3600);
         if (o1.code() != 0 || !Files.exists(nosound)) {
-            return Capability.ActionResult.fail(Map.of("why", "拼接失败 exit=" + o1.code(), "stderrTail", o1.tail(12)));
+            return Capability.ActionResult.fail(Map.of("why", "拼接失败 exit=" + o1.code(), "stderrTail", o1.errTail(12)));
         }
         // ② 混音
+        // ★ 2026-10-04：旧命令带 `-shortest` —— 它的语义就是"以短的那路为准截断"，
+        //   音轨短于画面时成片被砍尾，而退出码 0、文件存在、md5 照记 ⇒ 交付的是残片。
+        //   现在去掉 -shortest，并显式断言成片时长与片段总时长一致
+        //   （第 201 行早就把 videoSec 测出来了，却从没和谁比对过）。
+        //   ⚠ 试过 `-af apad`（"把音轨补到与画面同长"），**实测跑飞**：与 `-c:v copy` 同用时
+        //     apad 拿不到画面长度，会无限生成静音——15 秒写了 1.8MB 仍未结束（探针实证）。
+        //     故不加 apad；音轨短于画面时尾段没有声音（画面完整），音轨长于画面时由下面的
+        //     时长断言当场 FAIL。
+        double sumClipSec = 0;
+        List<String> clipDurs = new ArrayList<>();
+        for (Clip clip : clips) {
+            double cd = Proc.durationSec(ffmpeg, clip.file());
+            sumClipSec += Math.max(0, cd);
+            clipDurs.add(clip.shot() + "=" + round2(cd));
+        }
         Proc.Out o2 = Proc.run(List.of(ffmpeg, "-y", "-i", nosound.toString(), "-i", audio.toString(),
-                "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-shortest", out.toString()),
+                "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", out.toString()),
                 null, null, 1200);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("clips", clips.size());
         d.put("exit", o2.code());
-        d.put("stderrTail", o2.tail(10));
+        d.put("clipSec", clipDurs);
+        d.put("sumClipSec", round2(sumClipSec));
+        d.put("stderrTail", o2.errTail(10));
         if (o2.code() != 0 || !Files.exists(out)) {
             d.put("why", "混音/封装失败 exit=" + o2.code());
             return Capability.ActionResult.fail(d);
         }
+        double videoSec = Proc.durationSec(ffmpeg, out);
+        double tol = VoicePlugin.num(args.get("durationToleranceSec"), 0.5);
         d.put("final", out.toString());
         d.put("md5", Proc.md5(out));
-        d.put("videoSec", round2(Proc.durationSec(ffmpeg, out)));
+        d.put("videoSec", round2(videoSec));
+        if (sumClipSec > 0 && videoSec > 0 && Math.abs(videoSec - sumClipSec) > tol) {
+            d.put("why", "成片时长 " + round2(videoSec) + "s 与片段总时长 " + round2(sumClipSec)
+                    + "s 差 " + round2(Math.abs(videoSec - sumClipSec)) + "s > 容差 " + tol
+                    + "s（音轨与画面长度不一致，交付的可能是被截断的残片）");
+            return Capability.ActionResult.fail(d);
+        }
+        if (videoSec <= 0) {
+            d.put("why", "成片时长测不出（ffmpeg 读不到 Duration）：" + out
+                    + " —— 时长是判断「交付的是不是残片」的唯一依据，测不出不许放行");
+            return Capability.ActionResult.fail(d);
+        }
         Files0.deleteQuietly(nosound);
         return Capability.ActionResult.pass(d);
     }

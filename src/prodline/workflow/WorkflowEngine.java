@@ -249,6 +249,8 @@ public final class WorkflowEngine implements AutoCloseable {
     });
     private final AutoCloseable subscription;
     private volatile String outcome = "RUNNING";
+    /** 当前正在跑的 stage（异常兜底要往台账补哪一条 result 用它）。 */
+    private volatile String currentStage;
 
     public WorkflowEngine(List<StageDef> stageDefs, Map<String, Capability.Action> actions,
                           EventBus bus, Ledger ledger, String runId, List<String> resumeSkip) {
@@ -260,16 +262,19 @@ public final class WorkflowEngine implements AutoCloseable {
             stages.put(s.id(), s);
             setState(s.id(), "PENDING");
         }
-        subscription = bus.on("*", e -> worker.execute(() -> onEvent(e)));
+        subscription = bus.on("*", e -> worker.execute(() -> runOnWorker("事件分发", () -> onEvent(e))));
         this.resumeSkip = List.copyOf(resumeSkip);
     }
 
     private final List<String> resumeSkip;
 
     public void start() {
-        worker.execute(() -> {
+        worker.execute(() -> runOnWorker("启动/断点续跑", () -> {
             // 断点续跑：跳过的 stage 记 assumed-pass（先 intent 后 result——否则成孤儿结果）
             for (String id : resumeSkip) {
+                // currentStage 先于存在性检查赋值：这一步若抛异常，兜底要能把失败归到**用户点名的那个 id**上，
+                // 而不是留一条没有归属的异常（探针实测：原先归不到，台账里只剩其他 stage 的 blocked 记录）
+                currentStage = id;
                 StageDef s = stages.get(id);
                 if (s == null) throw new IllegalArgumentException("--skip/--fromStage 指定了不存在的 stage: " + id);
                 setState(id, "SKIP");
@@ -277,8 +282,58 @@ public final class WorkflowEngine implements AutoCloseable {
                 ledger.intent(runId, id);
                 ledger.result(runId, id, "SKIP", Map.of("why", "assumed-pass(resume)"));
             }
+            currentStage = null;
             kick();
-        });
+        }));
+    }
+
+    /**
+     * worker 线程上的一切执行都经这里 —— 任何逃逸异常都必须变成 FAILED + countDown。
+     *
+     * <p>⚠ 为什么必须有（清单第 9 条，最严重的一条）：worker 是 <code>newSingleThreadExecutor()</code>，
+     * 任务抛异常时 ThreadPoolExecutor 只把线程换掉、把堆栈打到 stderr，**不会**
+     * <code>finished.countDown()</code> —— 于是 await() 一路等到超时（默认 15000s ≈ 4h10m），
+     * 期间 state 停在 RUNNING、退出码最后才给，人看到的是"还在跑"。
+     * 「命令返回成功但那件事没发生」的反面同样致命：**没发生却显示还在发生**。
+     * 这里要的是"立刻、如实地失败"。
+     */
+    private void runOnWorker(String what, Runnable body) {
+        try {
+            body.run();
+        } catch (Throwable t) {
+            failHard(what, t);
+        } finally {
+            // countDown 收进 finally（清单第 9 条 b）：正常路径由 kick()/runStage() 负责释放，
+            // 这里只是最后一道"绝不允许挂住等待方"的保险（latch 计到 0 后再 count 是空操作）。
+            if (!"RUNNING".equals(outcome)) finished.countDown();
+        }
+    }
+
+    /** 逃逸异常的统一出口：如实记 ERROR + 封锁剩余 stage + 立刻放行等待方。 */
+    private void failHard(String what, Throwable t) {
+        String id = currentStage;
+        outcome = "FAILED";
+        System.err.println("[engine] worker 异常（" + what + (id == null ? "" : " @stage=" + id)
+                + "）：工作流立即判 FAILED —— 不再等 timeout，也不静默挂住: " + t);
+        t.printStackTrace();
+        if (id != null) {
+            try {
+                setState(id, "FAIL");
+                // 台账铁律「所有分支（含异常）都补 result」：异常类失败用台账既有词表 ERROR
+                // （与 action 抛异常同义），不新造状态；verify/limitations 对非 PASS 一律按未通过处理。
+                ledger.intent(runId, id);
+                ledger.result(runId, id, Capability.ActionResult.ERROR,
+                        Map.of("why", "engine worker 异常: " + t));
+            } catch (Throwable w) {
+                System.err.println("[engine] 异常路径补写台账也失败（台账本身不可写，如实报出）: " + w);
+            }
+        }
+        try {
+            publishBlocked();
+        } catch (Throwable w) {
+            System.err.println("[engine] 封锁剩余 stage 失败: " + w);
+        }
+        finished.countDown();
     }
 
     private static String doneType(String stage) { return "stage." + stage + ".done"; }
@@ -307,6 +362,7 @@ public final class WorkflowEngine implements AutoCloseable {
     }
 
     private void runStage(StageDef s) {
+        currentStage = s.id();   // 台账/latch 之外的任何一步抛异常，兜底要知道该给谁补 result
         setState(s.id(), "RUNNING");
         ledger.intent(runId, s.id());
         Capability.Action a = actions.get(s.action());
@@ -349,6 +405,7 @@ public final class WorkflowEngine implements AutoCloseable {
                 }
             }
         }
+        currentStage = null;
     }
 
     private void publishDone(StageDef s, boolean optionalFlag) {

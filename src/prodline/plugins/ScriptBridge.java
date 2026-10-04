@@ -23,8 +23,9 @@ import java.util.Map;
  * <p><b>参数规格（spec）</b>：每行 {@code {jsonKey, cliFlag, kind, def}}，kind 语义：
  * <ul>
  *   <li>{@code s} 字符串：有值才传；{@code S} 字符串：带缺省、总传
- *   <li>{@code i} 整数：&gt;0 才传；{@code I} 整数：带缺省、总传
- *   <li>{@code f} 浮点：&gt;0 才传；{@code F} 浮点：带缺省、总传
+ *   <li>{@code R} 字符串：必须是已存在的文件（存在性校验在本类内做，见 {@link #cmd}）
+ *   <li>{@code i} 整数：**给了就传**（0 与负数也传，"明确要求 0" ≠ "没提供"）；{@code I} 整数：带缺省、总传
+ *   <li>{@code f} 浮点：**给了就传**（同上）；{@code F} 浮点：带缺省、总传
  *   <li>{@code b} 布尔：true 才挂开关；{@code n} 布尔：false 才挂开关（反向开关）；
  *       {@code B} 恒挂开关（动词由 action 名固定，不由 args 决定）
  *   <li>{@code L} 列表：逐项 {@code flag 值}；{@code j} 列表：逗号连接成一个值
@@ -60,22 +61,34 @@ final class ScriptBridge {
                 }
                 case "R" -> {
                     // 必填且必须是已存在的文件（缺料不跑，跑了也是假结论）
+                    // ★ 2026-10-04：注释早就这么写，但校验只在 GatesPlugin.gate 外面补了一层——
+                    //   任何**直接调 ScriptBridge.run** 的插件按注释用 "R" 就会静默放过缺料输入。
+                    //   存在性校验下沉到本类：判据归判据，不依赖调用方记得自己再查一遍。
                     String v = str(args, key, null);
-                    if (v != null && !v.isEmpty()) { c.add(flag); c.add(v); }
+                    if (v == null || v.isEmpty()) throw new IllegalArgumentException(key + " 缺失（kind=R，必填文件）");
+                    if (!Files.isRegularFile(Path.of(v))) {
+                        throw new IllegalArgumentException(key + " 不是已存在的文件：" + v);
+                    }
+                    c.add(flag); c.add(v);
                 }
                 // S = 带缺省的字符串：有传值就用传值，没传才用缺省（写反会造成"传了也不生效"）
                 case "S" -> { c.add(flag); c.add(str(args, key, def)); }
                 case "i" -> {
-                    long v = Json.longOr(args, key, 0);
-                    if (v > 0) { c.add(flag); c.add(String.valueOf(v)); }
+                    // ★ 2026-10-04：旧写法 `v > 0 才传` 把 **0 与负数静默丢弃**——
+                    //   `vshift: 0`（明确要求不补偿）不传 ⇒ 脚本用自带缺省，判据被换掉而报告不留痕。
+                    //   现在：键存在且是数字就传（0/负数照传）；键不存在才不传；非数字报错。
+                    if (args.containsKey(key) && args.get(key) != null) {
+                        c.add(flag); c.add(String.valueOf(requireLong(args, key)));
+                    }
                 }
                 case "I" -> {
                     long v = Json.longOr(args, key, def == null ? 0 : Long.parseLong(def));
                     c.add(flag); c.add(String.valueOf(v));
                 }
                 case "f" -> {
-                    double v = num(args.get(key), 0);
-                    if (v > 0) { c.add(flag); c.add(fmt(v)); }
+                    if (args.containsKey(key) && args.get(key) != null) {
+                        c.add(flag); c.add(fmt(requireNum(args, key)));
+                    }
                 }
                 case "F" -> {
                     double v = num(args.get(key), def == null ? 0 : Double.parseDouble(def));
@@ -86,8 +99,16 @@ final class ScriptBridge {
                 case "n" -> { if (!Json.boolOr(args, key, true)) c.add(flag); }
                 case "P" -> {
                     // 一个开关后跟两个值（argparse nargs=2），如 --confirm SEG STYLE
+                    // ★ 2026-10-04：元素数 ≠2 时旧写法**静默不传** ⇒ 门禁照样 PASS，
+                    //   而"人眼确认后登记"这件事实际没发生。元素数不对就报错，不许静默。
                     List<Object> p = Json.arrOr(args, key);
-                    if (p.size() == 2) { c.add(flag); c.add(String.valueOf(p.get(0))); c.add(String.valueOf(p.get(1))); }
+                    if (!p.isEmpty()) {   // 压根没给（或给了空表）＝不做这项确认，不传是对的
+                        if (p.size() != 2) {
+                            throw new IllegalArgumentException("--confirm 需要 2 个值（实际 " + p.size()
+                                    + " 个）：" + p + "（不能静默不传，否则门禁会在没确认的情况下 PASS）");
+                        }
+                        c.add(flag); c.add(String.valueOf(p.get(0))); c.add(String.valueOf(p.get(1)));
+                    }
                 }
                 case "L" -> {
                     for (Object o : Json.arrOr(args, key)) { c.add(flag); c.add(String.valueOf(o)); }
@@ -129,12 +150,18 @@ final class ScriptBridge {
         Map<String, String> env = new LinkedHashMap<>();
         String projectRoot = Json.strOr(args, "projectRoot", null);
         if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        // ★ 2026-10-04：中文 Windows 下脚本 print 任何非 GBK 字符会抛 UnicodeEncodeError——
+        //   轻则 stdoutTail 乱码（判据证据不可读），重则"门禁自己挂了"。一处设好，所有门禁受益。
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
         Proc.Out o = Proc.run(c, Path.of(pluginsDir), env, Json.longOr(args, "timeoutSec", defaultTimeoutSec));
         d.put("script", script);
         d.put("cmd", c.toString());
         d.put("exit", o.code());
-        d.put("stderrTail", o.tail(12));
-        d.put("stdoutTail", o.tail(15));
+        // ★ 2026-10-04：out/err 分头取尾巴。旧写法两个字段都是 o.tail(...)，
+        //   一旦脚本往 stderr 写一行，stdoutTail 就成了 stderr 的复制品（判据证据丢失）。
+        d.put("stderrTail", o.errTail(12));
+        d.put("stdoutTail", o.outTail(15));
         if (o.code() != 0) {
             d.put("why", why + "（exit " + o.code() + "）");
             return Capability.ActionResult.fail(d);
@@ -159,8 +186,45 @@ final class ScriptBridge {
 
     static double num(Object v, double d) {
         if (v == null) return d;
-        if (v instanceof Number n) return n.doubleValue();
-        try { return Double.parseDouble(String.valueOf(v).trim()); } catch (NumberFormatException e) { return d; }
+        double x;
+        if (v instanceof Number n) x = n.doubleValue();
+        else {
+            try { x = Double.parseDouble(String.valueOf(v).trim()); }
+            catch (NumberFormatException e) { return d; }
+        }
+        // ★ 2026-10-04：字符串 "NaN"/"Infinity" **能解析成功**，直接返回真 NaN ⇒
+        //   后续比较恒为 false（判据静默失效）。非有限值一律退回缺省。
+        return Double.isFinite(x) ? x : d;
+    }
+
+    /**
+     * kind {@code i} 的严格取整：给了就必须是能解析的整数，解析不了就报错（不静默丢弃）。
+     * ★ 2026-10-04：旧写法 {@code Json.longOr(args,key,0)} 会把"给了但写成字符串/写错"的值
+     * 悄悄换成默认 0，再被 {@code >0} 过滤掉 —— 参数没传到，报告里却看不出任何异常。
+     */
+    static long requireLong(Map<String, Object> args, String key) {
+        Object v = args.get(key);
+        if (v instanceof Number n) return n.longValue();
+        if (v instanceof String s) {
+            try { return Long.parseLong(s.trim()); }
+            catch (NumberFormatException e) { throw new IllegalArgumentException(key + " 不是整数：" + s); }
+        }
+        throw new IllegalArgumentException(key + " 不是整数：" + v);
+    }
+
+    /** kind {@code f} 的严格取浮点：NaN/Infinity 一律报错（写进台账/JSON 会变成非法值）。 */
+    static double requireNum(Map<String, Object> args, String key) {
+        Object v = args.get(key);
+        double d;
+        if (v instanceof Number n) d = n.doubleValue();
+        else if (v instanceof String s) {
+            try { d = Double.parseDouble(s.trim()); }
+            catch (NumberFormatException e) { throw new IllegalArgumentException(key + " 不是数字：" + s); }
+        } else {
+            throw new IllegalArgumentException(key + " 不是数字：" + v);
+        }
+        if (!Double.isFinite(d)) throw new IllegalArgumentException(key + " 不是有限数：" + v);
+        return d;
     }
 
     static String fmt(double v) {
@@ -169,5 +233,25 @@ final class ScriptBridge {
 
     static String utf8(Path p) throws java.io.IOException {
         return Files.readString(p, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 取脚本 stdout 里 {@code [tag] SUMMARY {json}} 的机读计数（取最后一次出现的那行）。
+     *
+     * <p>★ 2026-10-04：只判退出码时，"真做了 12 段"和"12 段全跳过、零工作量"长得一模一样，
+     * 台账里连 ok/fail 计数都没有。要求脚本打一行机读摘要，插件就能断言工作量并记账。
+     */
+    static Map<String, Object> summary(String stdout, String tag) {
+        if (stdout == null) return null;
+        String marker = "[" + tag + "] SUMMARY ";
+        int idx = stdout.lastIndexOf(marker);
+        if (idx < 0) return null;
+        int e = stdout.indexOf('\n', idx);
+        String line = (e < 0 ? stdout.substring(idx) : stdout.substring(idx, e)).substring(marker.length()).trim();
+        try {
+            return Json.parseObj(line);
+        } catch (Exception ex) {
+            return null;
+        }
     }
 }

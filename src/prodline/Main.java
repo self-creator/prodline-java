@@ -34,6 +34,7 @@ import prodline.selftest.SelfTest;
 import prodline.util.Json;
 import prodline.util.Proc;
 import prodline.workflow.Ledger;
+import prodline.workflow.RunRegistry;
 import prodline.workflow.StandardFlows;
 import prodline.workflow.WorkflowEngine;
 
@@ -51,10 +52,21 @@ import java.util.concurrent.ThreadLocalRandom;
 /** CLI 入口：list / doctor / run / verify / selftest。 */
 public final class Main {
 
+    /**
+     * 命令行用法错误（重复 flag、取值缺失）——**一律退出码 2**，绝不静默取第一个。
+     * 独立成类型是为了让 main 能干净地报错，而不是被当成"程序崩了"打整串堆栈。
+     */
+    private static final class UsageError extends RuntimeException {
+        UsageError(String msg) { super(msg); }
+    }
+
     public static void main(String[] args) {
         try {
             int rc = dispatch(args);
             System.exit(rc);
+        } catch (UsageError e) {
+            System.err.println("[用法错误] " + e.getMessage());
+            System.exit(2);
         } catch (Exception e) {
             System.err.println("[prodline] " + e);
             e.printStackTrace();
@@ -73,13 +85,47 @@ public final class Main {
             case "board" -> boardCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "init" -> initCmd(a);
             case "flows" -> { printAvailableFlows("  "); yield 0; }
-            default -> { help(); yield 0; }
+            case "watch" -> watchCmd(a);
+            // help/--help/-h 是**显式**索要帮助 → 0；未知子命令 → 2（清单第 1 条）。
+            // 原先 default 返回 0：实测 `prodline run2` / `runs` / `foobar` 退出码全是 0，
+            // 脚本/CI 收到的信号是"成功"，而实际上**一件事都没发生**（本项目的头号病）。
+            case "help", "--help", "-h" -> { help(); yield 0; }
+            default -> {
+                System.err.println("[用法错误] 未知子命令: " + a[0]
+                        + "（可用: list / selftest / doctor / run / verify / board / init / flows / watch / help）");
+                System.err.println("  未知子命令一律退出码 2 —— 不做「看起来成功了」的默认动作。");
+                help();
+                yield 2;
+            }
         };
     }
 
+    /**
+     * 取 flag 的取值（紧跟其后的那个 token）。
+     *
+     * ⚠ 为什么必须报错而不是"取第一个"（清单第 5 条）：
+     *  - `--only a --only b` 实测只返回 a，b 被静默丢弃 → 那个 stage 被 SKIP → 退出码 0，
+     *    用户以为两个都跑了（命令成功，但那件事没发生）；
+     *  - `--skip --only`（漏写 skip 的值）会把 `--only` 当成 stage id 吃进去。
+     * 两种形态都是"命令行与真实执行不一致且零信号"，因此：重复 flag → 报错；取值以 '-' 开头 → 报错。
+     */
     private static String argValue(String[] a, String flag) {
-        for (int i = 0; i < a.length - 1; i++) if (flag.equals(a[i])) return a[i + 1];
-        return null;
+        String val = null;
+        for (int i = 0; i < a.length; i++) {
+            if (!flag.equals(a[i])) continue;
+            if (val != null) {
+                throw new UsageError("参数 " + flag + " 重复出现（后面的值不会生效；静默丢弃第一个/后一个都是禁止的，请只写一次）");
+            }
+            if (i + 1 >= a.length) {
+                throw new UsageError("参数 " + flag + " 缺少取值（它出现在命令行末尾）");
+            }
+            String v = a[i + 1];
+            if (v.startsWith("-")) {
+                throw new UsageError("参数 " + flag + " 缺少取值：后面跟的是 " + v + "（看起来是另一个参数）");
+            }
+            val = v;
+        }
+        return val;
     }
 
     private static boolean hasFlag(String[] a, String flag) {
@@ -147,8 +193,19 @@ public final class Main {
             CapabilityContext ctx = new CapabilityContext(Contexts.create(), bus, emptyProfile, Path.of("."));
             var results = CapabilityLoader.install(capabilities(tmp), ctx);
             System.out.println("已装配能力与 action：");
-            for (var r : results) System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
+            boolean bad = false;
+            for (var r : results) {
+                System.out.printf("  %-8s %-9s %s%n", r.name(), r.status(), r.note());
+                if (!CapabilityLoader.InstallResult.INSTALLED.equals(r.status())) bad = true;
+            }
             System.out.println("  actions: " + ctx.actions().keySet());
+            // 清单不完整就必须非 0（清单第 3 条）：与 boot 的 fail-closed 同一判据。
+            // 原先无论 FAILED/SKIPPED 都返回 0 —— 「清单能打印」被当成了「能力可用」，
+            // 于是装配坏掉时调用方拿到的仍是"成功"。
+            if (bad) {
+                System.err.println("[list] 装配存在失败/跳过（清单不完整，不得当作可用）——退出码 2");
+                return 2;
+            }
             return 0;
         } finally {
             bus.close();
@@ -173,15 +230,35 @@ public final class Main {
             if (!ok) bad++;
         }
         String url = Json.strOr(paths, "comfyuiUrl", "http://127.0.0.1:8188");
+        // 服务探针必须三态且可分辨（清单第 4 条）：有(OK) / 没有(DOWN) / 查不了(异常)。
+        // 三者都算"不健康"并计入 bad；"查不了"的原因必须能分辨（连不上？被拒绝？超时？DNS？），
+        // 原先一律打印"服务未启动"并把异常 e 丢掉 —— 那是把"没查"说成"查过了没有"。
         try {
             var hc = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(3)).build();
             var resp = hc.send(java.net.http.HttpRequest.newBuilder(URI(url)).GET().build(),
                     java.net.http.HttpResponse.BodyHandlers.ofString());
-            System.out.printf("  %-14s %-5s HTTP %d%n", "comfyui", resp.statusCode() == 200 ? "OK" : "BAD", resp.statusCode());
+            boolean ok = resp.statusCode() == 200;
+            System.out.printf("  %-14s %-5s HTTP %d%n", "comfyui", ok ? "OK" : "BAD", resp.statusCode());
+            if (!ok) bad++;   // 非 200 原先不计数 ⇒ 服务坏着也报"配置完整"
+        } catch (java.net.ConnectException e) {
+            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN",
+                    "连接被拒绝（端口上没人监听；gen/audio/final 会 FAIL）: " + e);
+            bad++;
+        } catch (java.net.http.HttpTimeoutException e) {
+            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN",
+                    "连接/读取超时（地址在但无响应）: " + e);
+            bad++;
+        } catch (java.net.UnknownHostException e) {
+            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN",
+                    "域名解析失败（DNS：配置的 comfyuiUrl 主机名不存在）: " + e);
+            bad++;
         } catch (Exception e) {
-            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN", "服务未启动（gen/audio/final 会 FAIL）");
+            System.out.printf("  %-14s %-5s %s%n", "comfyui", "DOWN",
+                    "探测失败（未归入上面三类，按不健康计）: " + e);
+            bad++;
         }
-        System.out.println("── 结论: " + (bad == 0 ? "路径配置完整" : "有 " + bad + " 项路径缺失"));
+        System.out.println("── 结论: " + (bad == 0 ? "路径配置完整、服务健康"
+                : "有 " + bad + " 项不健康（路径缺失与/或服务不可用）"));
         return bad == 0 ? 0 : 1;
     }
 
@@ -327,6 +404,40 @@ public final class Main {
         // ISS-10（2026-10-03 首跑实证）：两种形态都收——传 runId 时自动拼 runsDir 前缀
         String resumeDir = argValue(a, "--resume");
         String resumeRunId = null;
+        // ── 运行治理层（引擎之上，2026-10-04 定稿）：登记/发现/续跑 ─────────────
+        // run.json 是 run 级状态的唯一真相源：进程死了它停在 RUNNING —— 这就是「未完成」的证据。
+        // --continue = 自动发现「同配置（profileSha 相同）」的最新未完成 run 并接上台账续跑；
+        // 配置变过（指纹不同）绝不自动接（防新旧输入混跑），只提示显式 --resume。
+        boolean contFlag = hasFlag(a, "--continue");
+        boolean freshFlag = hasFlag(a, "--fresh");
+        if (contFlag && freshFlag) {
+            throw new UsageError("--continue 与 --fresh 互斥：续跑与声明全新跑只能选一个");
+        }
+        String profileSha = RunRegistry.profileSha(profile);
+        Path contRunsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
+        if (contFlag) {
+            var scan = RunRegistry.scan(contRunsRoot, profileSha);
+            if (scan.continuableRuns().isEmpty()) {
+                System.out.println("[continue] 没有同配置的可续跑 run（无未完成登记）——全新开跑");
+            } else {
+                var pick = scan.continuableRuns().get(0);
+                if (!Files.exists(pick.dir().resolve("ledger.jsonl"))) {
+                    System.out.println("[continue] 命中未完成登记但台账缺失（第一段没跑完就中断）——按全新跑处理: " + pick.dir());
+                } else if (resumeDir != null) {
+                    throw new UsageError("--continue 与 --resume 互斥（--continue 本身就是自动找断点的 --resume）");
+                } else {
+                    resumeDir = pick.dir().toString();
+                    System.out.println("[continue] 续跑同配置未完成 run: " + pick.dir() + "（status=" + pick.status() + "）");
+                }
+            }
+        } else if (!freshFlag && resumeDir == null) {
+            var scan = RunRegistry.scan(contRunsRoot, profileSha);
+            if (!scan.continuableRuns().isEmpty()) {
+                var top = scan.continuableRuns().get(0);
+                System.out.println("[registry] ⚠ 发现同配置未完成 run: " + top.dir() + "（status=" + top.status() + "）");
+                System.out.println("[registry]    续跑: 加 --continue   确认全新跑: 加 --fresh");
+            }
+        }
         if (resumeDir != null) {
             Path rl = Path.of(resumeDir, "ledger.jsonl");
             if (!Files.exists(rl)) {
@@ -370,6 +481,20 @@ public final class Main {
             }
             if (!seen) { System.err.println("--fromStage 不存在: " + from); return 2; }
         }
+        // --skip 的 stage 名必须先校验存在性（清单第 9 条 c）：原先只有 --only/--fromStage 校验，
+        // 写错的 --skip id 会被静默丢掉（用户以为"跳过了"，其实照跑）；而 --resume 带进来的
+        // 不存在 id 会让引擎 worker 抛异常（轻则静默挂满 timeout）。两者都从这里 return 2 挡掉。
+        {
+            java.util.Set<String> knownIds = new java.util.LinkedHashSet<>();
+            for (var s : stages) knownIds.add(s.id());
+            for (String id : skip) {
+                if (!knownIds.contains(id)) {
+                    System.err.println("--skip/--resume 指定的阶段在当前编排里不存在: " + id
+                            + "（已有阶段: " + String.join(",", knownIds) + "）");
+                    return 2;
+                }
+            }
+        }
         // --only <id>[,<id>]：只跑指定阶段（其余以 SKIP 让路，waits 链不断——flow-run 取优移植）
         // 2026-10-04：支持逗号分隔——上游被 skip 时 waits 不满足会导致目标阶段连带 SKIP，
         // 想跑下游必须把上游一起列进来（--skip 早已支持逗号，此处原为不一致）
@@ -386,6 +511,18 @@ public final class Main {
                 }
             }
             for (var s : stages) if (!onlyIds.contains(s.id())) skip.add(s.id());
+            // --only 是「必须跑」的权威声明（清单第 8 条）：若该 id 已在 skip 集合里
+            // （--skip 显式写了 / --resume 台账里是 PASS / --fromStage 之前的阶段），
+            // 引擎仍会把它写成 SKIP{why:assumed-pass(resume)}，工作流 DONE、退出码 0，
+            // 而**实际一件事都没发生**。以 only 为准移出跳过集合，并显式告知（不静默）。
+            for (String id : onlyIds) {
+                boolean removed = false;
+                while (skip.remove(id)) removed = true;
+                if (removed) {
+                    System.out.println("[--only] " + id + " 原本在跳过集合里（--skip/--resume/--fromStage）——"
+                            + "按「必须跑」的声明移除该跳过项，本次会真跑");
+                }
+            }
         }
         // --dry-run：零副作用演练（flow-run 取优移植）——必须在建 runDir 之前做：
         // 不碰 runsDir、不建 runDir、不写台账，只验证动作已注册 + waits 引用存在，并打印计划。
@@ -420,6 +557,17 @@ public final class Main {
         Path runsRoot = Path.of(Json.strOr(profile, "runsDir", "runs"));
         Path runDir = Path.of(resumeDir != null ? resumeDir : runsRoot.resolve(runId).toString());
         Files.createDirectories(runDir);
+        // 运行登记（治理层）：run.json 落盘即「在跑」的证据。进程被杀不会走到收尾 → 留在 RUNNING → --continue 可发现。
+        // resume 场景不覆盖原 startedAt（本次续跑时间记 resumedAt），保住 run 的原始起点。
+        Map<String, Object> regPatch = new LinkedHashMap<>();
+        regPatch.put("runId", runId);
+        regPatch.put("flow", flowLabel(profile));
+        regPatch.put("profileSha", profileSha);
+        regPatch.put("status", RunRegistry.RUNNING);
+        regPatch.put("pid", ProcessHandle.current().pid());
+        if (resumeDir == null) regPatch.put("startedAt", Instant.now().toString());
+        else regPatch.put("resumedAt", Instant.now().toString());
+        RunRegistry.write(runDir, regPatch);
         // run 级锁（V2 复检 GLM：双开并发追加会交错损坏 JSONL）——进程存活期间持有，结束释放
         java.nio.channels.FileLock runLock;
         java.nio.channels.FileChannel lockCh = java.nio.channels.FileChannel.open(
@@ -449,11 +597,16 @@ public final class Main {
             List<String> anomalies = ledger.anomalies(180);
             List<String> pending = ledger.pending(180);
             if (!pending.isEmpty()) System.out.println("  进行中(未超宽限): " + pending);
+            int rc;
             if (!anomalies.isEmpty()) {
                 System.out.println("  台账异常: " + anomalies);
-                return 1;
+                rc = 1;
+            } else {
+                rc = "DONE".equals(outcome) ? 0 : 1;
             }
-            return "DONE".equals(outcome) ? 0 : 1;
+            // 运行收尾（治理层）：写终态 DONE/FAILED。异常/被杀走不到这里 = 留 RUNNING = 可续跑。
+            RunRegistry.finish(runDir, rc, outcome);
+            return rc;
         } finally {
             if (eng != null) eng.close();
             bus.close();
@@ -489,22 +642,27 @@ public final class Main {
         Path runDir = Path.of(runDirStr);
         Ledger ledger = new Ledger(runDir.resolve("ledger.jsonl"));
         String runId = runDir.getFileName().toString();
-        Map<String, String> byStage = new java.util.LinkedHashMap<>();
-        for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
-        for (var row : ledger.read().rows()) {
-            if (!"result".equals(String.valueOf(row.get("kind")))) continue;
-            // B15：台账若混入别的 runId（异常写入/手工拼接），不得污染本次结论
-            Object rid = row.get("runId");
-            if (rid != null && !String.valueOf(rid).equals(runId)) continue;
-            byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
-        }
+        // 结论聚合与 verify 共用同一口径（Ledger.lastStatuses：assumed-pass 不得覆盖真实 PASS）。
+        // B15：台账若混入别的 runId（异常写入/手工拼接），不得污染本次结论——聚合方法自带 runId 过滤。
+        Map<String, String> byStage = stageStatuses(ledger, WorkflowEngine.parseStages(profile), runId);
         var dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runId);
         List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
         List<String> anomalies = ledger.anomalies(180);
+        List<String> fo = prodline.workflow.Limitations.failOverridden(ledger, runId);
         Path out = runDir.resolve("看板.html");
         prodline.workflow.Board.write(out, runId, byStage, dataByStage, lims, anomalies);
         System.out.println("看板已生成: " + out);
-        return 0;
+        // 看板生成成功 ≠ 结论通过（清单第 2 条 a）：原先无论台账有多少异常、stage 是不是 PASS，
+        // 一律返回 0 —— 于是脚本里 board 永远绿，"交付前总闸"只管生成、不管结论。
+        // 现在：台账异常 / 非 PASS / 无结论 / 覆盖式通过 → 1；只有全绿才 0（口径与 verify 完全一致）。
+        if (!anomalies.isEmpty()) System.out.println("  台账异常: " + anomalies);
+        for (var e : byStage.entrySet()) {
+            if (e.getValue() == null) System.out.println("  无结论(MISSING): " + e.getKey());
+        }
+        if (!fo.isEmpty()) System.out.println("  曾有 stage FAIL/ERROR 后被重跑覆盖为 PASS: " + fo);
+        boolean ok = anomalies.isEmpty() && fo.isEmpty() && deliveryOk(profile, byStage, dataByStage);
+        System.out.println("  结论: " + (ok ? "全部通过（可交付）" : "存在异常/未通过/无结论（不得交付）"));
+        return ok ? 0 : 1;
     }
 
     private static int verifyCmd(String profilePath, String runDirStr) throws Exception {
@@ -540,30 +698,75 @@ public final class Main {
                 }
             }
         }
-        Map<String, String> byStage = new java.util.LinkedHashMap<>();
         String runId = runDir.getFileName().toString();
-        // 逐 stage 取该 run 最新结论（B15：按 runId 过滤，防止别的 run 混进同一份台账）
-        for (var st : WorkflowEngine.parseStages(profile)) byStage.put(st.id(), null);
-        for (var row : ledger.read().rows()) {
-            if (!"result".equals(String.valueOf(row.get("kind")))) continue;
-            Object rid = row.get("runId");
-            if (rid != null && !String.valueOf(rid).equals(runId)) continue;
-            byStage.put(String.valueOf(row.get("stage")), String.valueOf(row.get("status")));
-        }
+        // 逐 stage 取该 run 的最新结论（B15：按 runId 过滤，防止别的 run 混进同一份台账）。
+        // ⚠ 必须走 Ledger.lastStatuses（清单第 6 条）：它带「assumed-pass 重述不得覆盖真实 PASS」的特判。
+        // 原先这里按文件顺序取最后一条 result，于是 resume 之后真实 PASS 被重述行
+        // SKIP{why:assumed-pass} 覆盖 ⇒ verify 必然判「不得交付」，与 --resume 的判定方向相反。
+        Map<String, String> byStage = stageStatuses(ledger, WorkflowEngine.parseStages(profile), runId);
         System.out.println("── verify " + runDir);
         for (var e : byStage.entrySet()) System.out.printf("  %-10s %s%n", e.getKey(), e.getValue() == null ? "MISSING" : e.getValue());
         if (!anomalies.isEmpty()) { System.out.println("  台账异常: " + anomalies); return 1; }
         // V1 复检（三家一致）：SKIP（assumed-pass/blocked）≠ 验过——不计入可交付，进 limitations
         // V3 复检 GLM 残留面：optional stage 失败=SKIP，若一并判不可交付则 optional 语义自相矛盾
-        //   → 豁免判据：SKIP 且该 stage 在 profile 里 optional=true 且 why 含"optional=true"
+        //   → 豁免判据由 deliveryOk 统一实现（board 用同一份，避免"看板绿、总闸红"）
+        Map<String, Map<String, Object>> dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runId);
+        boolean allPass = deliveryOk(profile, byStage, dataByStage);
+        List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
+        List<String> fo = prodline.workflow.Limitations.failOverridden(ledger, runId);
+        // V3 复检 DeepSeek 高：曾FAIL重跑PASS 不能只列举——直接降级为不可交付（待人工确认）
+        // 清单第 7 条：ERROR（抛异常/未注册）与 FAIL 同罪且更可疑，一并计入覆盖式通过（在 Limitations 内实现）
+        boolean overridden = !fo.isEmpty();
+        if (overridden) {
+            lims.add("曾有 stage FAIL/ERROR 后被重跑覆盖为 PASS（需人工确认修复真实成立后才可交付）: " + fo);
+            allPass = false;
+        }
+        // 结论行必须与退出码同一判据（清单第 6 条顺带修）：原先先打印"全部通过（可交付）"、
+        // 再因覆盖式通过把 allPass 改回 false，于是**日志说绿、退出码说红** ——
+        // 恰是最容易被误读成"过了"的那种不一致。
+        System.out.println("  结论: " + (allPass ? "全部通过（可交付）"
+                : (overridden ? "存在覆盖式通过（曾 FAIL/ERROR 后重跑 PASS，不得交付）"
+                              : "存在未通过/缺失结论（不得交付）")));
+        System.out.println("  本次没证明什么:");
+        if (lims.isEmpty()) System.out.println("    （无——所有可验项均已验）");
+        else for (String l : lims) System.out.println("    - " + l);
+        return allPass ? 0 : 1;
+    }
+
+    /**
+     * 逐 stage 的最终结论——<code>--resume</code> 重建已完成集合、<code>verify</code>、<code>board</code>
+     * **共用同一份口径**。
+     *
+     * <p>⚠ 为什么必须收口（清单第 6 条）：<code>Ledger.lastStatuses</code> 里有
+     * 「assumed-pass 重述不得覆盖真实 PASS」的特判（下一次 resume 若被毒化，代价实测 3.5h GPU），
+     * 而 verify/board 原先各自按文件顺序取最后一条 result —— 一次 resume 之后真实 PASS 被
+     * SKIP{why:assumed-pass} 覆盖，verify 必然判「不得交付」，与 resume 的判定方向相反。
+     * 同一份判据只能有一处实现，否则两边迟早互相打脸。
+     *
+     * <p>无 result 的 stage 记为 <code>null</code>（MISSING）：「读不到结论」绝不当成「通过」。
+     */
+    private static Map<String, String> stageStatuses(Ledger ledger, List<WorkflowEngine.StageDef> stages, String runId) {
+        Map<String, String> byStage = new java.util.LinkedHashMap<>();
+        for (var st : stages) byStage.put(st.id(), null);
+        byStage.putAll(ledger.lastStatuses(runId));
+        return byStage;
+    }
+
+    /**
+     * 交付判据（verify 与 board 必须是同一份）：每个 stage 都要有结论且为 PASS；
+     * 唯一豁免是「optional=true 且 why 里写明 optional=true 的 SKIP」。
+     * 覆盖式通过（曾 FAIL/ERROR 后重跑 PASS）由 <code>Limitations.failOverridden</code> 单独判，
+     * 由调用方自行降级为不可交付。
+     */
+    private static boolean deliveryOk(Map<String, Object> profile, Map<String, String> byStage,
+                                      Map<String, Map<String, Object>> dataByStage) {
         Map<String, Object> wfP = Json.obj(profile, "workflow");
         java.util.Set<String> optionalStages = new java.util.HashSet<>();
         for (Object o2 : Json.arrOr(wfP, "stages")) {
             if (o2 instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("optional")))
                 optionalStages.add(String.valueOf(m.get("id")));
         }
-        Map<String, Map<String, Object>> dataByStage = prodline.workflow.Limitations.dataByStage(ledger, runDir.getFileName().toString());
-        boolean allPass = byStage.entrySet().stream().allMatch(e -> {
+        return byStage.entrySet().stream().allMatch(e -> {
             String st = e.getValue();
             if ("PASS".equals(st)) return true;
             if ("SKIP".equals(st) && optionalStages.contains(e.getKey())) {
@@ -572,23 +775,164 @@ public final class Main {
             }
             return false;
         });
-        System.out.println("  结论: " + (allPass ? "全部通过（可交付）" : "存在未通过/缺失结论（不得交付）"));
-        List<String> lims = prodline.workflow.Limitations.of(profile, byStage, dataByStage);
-        List<String> fo = prodline.workflow.Limitations.failOverridden(ledger, runDir.getFileName().toString());
-        // V3 复检 DeepSeek 高：曾FAIL重跑PASS 不能只列举——直接降级为不可交付（待人工确认）
-        boolean overridden = !fo.isEmpty();
-        if (overridden) {
-            lims.add("曾有 stage FAIL 后被重跑覆盖为 PASS（需人工确认修复真实成立后才可交付）: " + fo);
-            allPass = false;
-        }
-        System.out.println("  本次没证明什么:");
-        if (lims.isEmpty()) System.out.println("    （无——所有可验项均已验）");
-        else for (String l : lims) System.out.println("    - " + l);
-        return allPass ? 0 : 1;
     }
 
     private static String TimeStamp() {
         return java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(java.time.ZonedDateTime.now());
+    }
+
+    /**
+     * 运行治理层 · 进程守护（watch）：以子进程拉起 {@code run --continue}，崩溃自动续跑重启。
+     * <p>设计参照（GitHub 调研 2026-10-04）：conductor-oss（32.2k★，Apache-2.0——状态在盘上、
+     * 进程可丢弃）、PowerJob（7.8k★，Apache-2.0——DAG 失败节点重跑）、xxl-job（30.6k★，GPL——
+     * 心跳/故障转移思想参考，代码不可采）。决策表钉在 {@link RunRegistry#watchDecision}（T45 自测）。
+     *
+     * <p>两种形态（2026-10-04 全自动托管定稿）：
+     * <ul>
+     *   <li><b>陪跑</b> {@code watch --profile X}：前台陪一个 run 到终态（手工/交互用）；</li>
+     *   <li><b>哨兵</b> {@code watch --ensure --plan watch-plan.txt}：短命进程——扫工单里每个
+     *       profile 的未完成 run：有且锁空闲才拉起，处理完即退出。配合 Windows 计划任务每 10 分钟
+     *       触发一次 → 宿主 svchost(Task Scheduler)，独立于 agent 沙箱进程树（Job 对象管不着，
+     *       关掉会话照跑）；没任务时秒退（自动销毁，绝不空转常驻）。挂新任务 = 改 plan 文件即可，
+     *       哨兵下轮自取——全程无人工按钮。</li>
+     * </ul>
+     * 红灯（FAILED）哨兵不自动重跑：红灯=修输入的人工领域，自动重跑=白烧 GPU（与
+     * {@link RunRegistry#watchDecision} rc=1「转人工」同一哲学）。
+     */
+    private static int watchCmd(String[] a) throws Exception {
+        String profilePath = argValue(a, "--profile");
+        String planPath = argValue(a, "--plan");
+        boolean ensure = hasFlag(a, "--ensure");
+        int maxRestarts = intFlag(a, "--maxRestarts", 3);
+        long intervalSec = longFlag(a, "--intervalSec", 30);
+        if (maxRestarts < 0 || intervalSec < 0) {
+            System.err.println("[watch] --maxRestarts/--intervalSec 不能为负");
+            return 2;
+        }
+        List<String> profiles;
+        if (profilePath != null) {
+            profiles = List.of(profilePath);
+        } else if (planPath != null) {
+            profiles = RunRegistry.readPlanFile(Path.of(planPath));
+        } else {
+            System.err.println("用法: watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]");
+            System.err.println("      watch --ensure --plan <工单.txt>   # 哨兵模式（计划任务托管用）");
+            return 2;
+        }
+        if (ensure) {
+            // ── 哨兵模式：短命进程，扫工单 → 有活才干 → 干完即退出（自动销毁） ──
+            for (String pp : profiles) {
+                try {
+                    Map<String, Object> prof = Json.parseObj(Files.readString(Path.of(pp), StandardCharsets.UTF_8));
+                    String sha = RunRegistry.profileSha(prof);
+                    Path runsRoot = Path.of(Json.strOr(prof, "runsDir", "runs"));
+                    var scan = RunRegistry.scan(runsRoot, sha);
+                    if (scan.continuableRuns().isEmpty()) {
+                        System.out.println("[watch] ensure: " + pp + " 无未完成 run → 跳过");
+                        continue;
+                    }
+                    var pick = scan.continuableRuns().get(0);
+                    Boolean free = RunRegistry.probeLockFree(pick.dir());
+                    int gate = RunRegistry.ensureGate(pick.status(), free);
+                    switch (gate) {
+                        case 0 -> System.out.println("[watch] ensure: " + pick.dir() + " 无任务 → 跳过");
+                        case 1 -> System.out.println("[watch] ensure: " + pick.dir()
+                                + " 实例在跑/锁判不了 → 跳过（防叠加）");
+                        case 3 -> System.out.println("[watch] ensure: " + pick.dir()
+                                + " 红灯待人工修输入 → 跳过（不自动重烧 GPU）");
+                        default -> {
+                            System.out.println("[watch] ensure: 拉起续跑 " + pick.dir()
+                                    + "（status=" + pick.status() + "）");
+                            watchOne(pp, maxRestarts, intervalSec);
+                        }
+                    }
+                } catch (Exception e) {
+                    System.err.println("[watch] ensure: " + pp + " 处理失败（跳过，下一轮再试）: " + e.getMessage());
+                }
+            }
+            System.out.println("[watch] ensure: 本轮工单处理完毕 → 哨兵退出（短命进程，自动销毁）");
+            return 0;
+        }
+        if (profiles.size() != 1) {
+            System.err.println("[watch] 陪跑模式一次只带一个 --profile（多任务请用 --ensure --plan）");
+            return 2;
+        }
+        return watchOne(profiles.get(0), maxRestarts, intervalSec);
+    }
+
+    /** 陪跑单元：前台坐进一个 run 里，按决策表重启直到终态/额度耗尽。任何分支都有终点，不空转。 */
+    private static int watchOne(String profilePath, int maxRestarts, long intervalSec) throws Exception {
+        System.out.println("── watch 守护启动：最多重启 " + maxRestarts + " 次，重启间隔 " + intervalSec + "s ──");
+        System.out.println("  策略: 完成→收工 | 门禁红灯→转人工(修输入) | 配置错误→放弃 | 崩溃/锁占用→自动续跑重启");
+        int attempt = 0;
+        while (true) {
+            attempt++;
+            int restartsLeft = maxRestarts - (attempt - 1);
+            List<String> cmd = RunRegistry.childRunCommand(profilePath);
+            System.out.println("[watch] 第 " + attempt + " 次尝试（剩余重启额度 " + Math.max(restartsLeft, 0) + "）: "
+                    + String.join(" ", cmd));
+            Process p = new ProcessBuilder(cmd).inheritIO().start();
+            int rc = p.waitFor();
+            int d = RunRegistry.watchDecision(rc, restartsLeft);
+            String verdict = switch (d) {
+                case 0 -> "收工";
+                case 1 -> "间隔后重启";
+                case 2 -> "转人工";
+                default -> "配置错误，放弃";
+            };
+            System.out.println("[watch] 子进程退出码 " + rc + " → " + verdict);
+            switch (d) {
+                case 0 -> {
+                    System.out.println("[watch] run 完成，守护结束。");
+                    return 0;
+                }
+                case 1 -> {
+                    Thread.sleep(intervalSec * 1000);
+                }
+                case 2 -> {
+                    System.err.println("[watch] 需人工介入：修完输入后 `prodline run --profile " + profilePath
+                            + " --continue` 从断点续跑（PASS 阶段不重出）。");
+                    return 1;
+                }
+                default -> {
+                    System.err.println("[watch] 用法/配置错误（退出码 " + rc + "），重启无意义——修好 profile 再启动 watch。");
+                    return 2;
+                }
+            }
+        }
+    }
+
+    /** profile 的 flow 声明标签（run.json 登记/横幅展示用；未声明 = adhoc）。 */
+    private static String flowLabel(Map<String, Object> profile) {
+        if (profile.get("flow") instanceof Map<?, ?> fm) {
+            Object nObj = fm.get("name");
+            String n = nObj == null ? "adhoc" : String.valueOf(nObj);
+            Object vObj = fm.get("version");
+            String v = vObj == null ? "" : String.valueOf(vObj);
+            return v.isEmpty() ? n : n + "/" + v;
+        }
+        return "adhoc";
+    }
+
+    /** 整数 flag（治理层参数），非法值显式报错，不静默取默认。 */
+    private static int intFlag(String[] a, String flag, int dflt) {
+        String v = argValue(a, flag);
+        if (v == null) return dflt;
+        try {
+            return Integer.parseInt(v);
+        } catch (NumberFormatException e) {
+            throw new UsageError("参数 " + flag + " 需要整数: " + v);
+        }
+    }
+
+    private static long longFlag(String[] a, String flag, long dflt) {
+        String v = argValue(a, flag);
+        if (v == null) return dflt;
+        try {
+            return Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            throw new UsageError("参数 " + flag + " 需要整数: " + v);
+        }
     }
 
     private static void help() {
@@ -596,16 +940,38 @@ public final class Main {
                 prodline-java —— 事件驱动产线工作流（能力插件化，包装现有产线，不动它）
 
                 用法:
-                  prodline list                                   查看已装配能力与 action
+                  prodline list                                   查看已装配能力与 action（装配有失败/跳过 = 退出码 2）
                   prodline selftest                               内置自检（零 GPU/零网络）
-                  prodline doctor --profile <p.json>              项目配置体检
+                  prodline doctor --profile <p.json>              项目配置体检 + 服务探活（不健康 = 退出码 1）
                   prodline run --profile <p.json> [--fromStage id|--only id|--skip a,b|--dry-run]
+                                                 [--resume <runDir|runId>]
                                                                   跑一次工作流（会触发真实生产；--dry-run 零副作用演练）
-                  prodline init --projectRoot <根> --slug <ascii名> --repo <守护启动器仓库>
-                                                                  新项目一键接入（目录树+守护三件套）
+                                                                  --only 是「必须跑」的声明：即使它在 --skip/--resume/
+                                                                    --fromStage 的跳过集合里，也会被移除并真跑
+                                                                  --resume 按台账重建已完成集合（只信真实 PASS；
+                                                                    被 assumed-pass 重述覆盖过的真实 PASS 依然算完成）
+                                                                  --skip 的阶段名先校验存在性，写错即退出码 2（不静默忽略）
+                                                                  --continue 自动续跑同配置未完成 run（profileSha 指纹匹配）
+                                                                  --fresh 声明确认全新跑（存在未完成 run 时不打横幅）
+                  prodline verify --profile <p.json> --runDir <runs/<runId>>
+                                                                  交付前总闸：台账证据链 + 逐 stage 结论 + 门禁结论复核
+                                                                  全部通过=0；有异常/非 PASS/无结论/覆盖式通过=1
                   prodline board --profile <p.json> --runDir <runs/<runId>>
                                                                   生成静态 HTML 看板（台账投影）
-                                                                  交付前总闸：台账+门禁结论复核
+                                                                  结论口径与 verify 一致：生成成功 ≠ 结论通过，
+                                                                  有异常/非 PASS/无结论 = 退出码 1
+                  prodline flows                                  列出可用标准编排（flows/ 资产）
+                  prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
+                                                                  进程守护（陪跑）：子进程拉起 run --continue，崩溃自动续跑重启
+                                                                  （完成→收工；门禁红灯→转人工；配置错误→放弃）
+                  prodline watch --ensure --plan <工单.txt>       进程守护（哨兵）：短命进程——扫工单里每个 profile，
+                                                                  有未完成 run 且锁空闲才拉起，处理完即退出（自动销毁）；
+                                                                  配合计划任务每 10 分钟触发 → 独立于 agent 沙箱，
+                                                                  没任务不空转；红灯(FAILED)不自动重跑（修输入是人工领域）
+                  prodline init --projectRoot <根> --slug <ascii名> --repo <守护启动器仓库>
+                                                                  新项目一键接入（目录树+守护三件套）
+                  prodline help | --help | -h                     显示本帮助
+                  未知子命令一律退出码 2。
                 """);
     }
 }

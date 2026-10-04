@@ -19,6 +19,7 @@ import java.util.Set;
  *   - 剪辑单的 shot 号必须落在分镜表镜头数内
  *   - 剪辑单 src（场景 ID）必须在分镜表 scenes 里声明——scenes 未声明则记 UNVERIFIED
  *     （requireRefs=true 时不许 UNVERIFIED，直接 FAIL）
+ *   - 缺字段（id / who / shot）同"元素不是对象"一律记 error——漏字段恰恰是"表结构非法"要抓的情形
  * 纯静态解析，零正则（本机 JDK 正则不可信，见 README）。
  */
 public final class ReferenceGraph {
@@ -27,7 +28,9 @@ public final class ReferenceGraph {
 
     /** args: { storyboard, edl?, requireRefs? } */
     public static Capability.ActionResult check(Map<String, Object> args) {
-        Path sb = Path.of(Json.str(args, "storyboard"));
+        String sbArg = Json.strOr(args, "storyboard", null);
+        if (sbArg == null || sbArg.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 storyboard"));
+        Path sb = Path.of(sbArg);
         if (!Files.exists(sb)) return Capability.ActionResult.fail(Map.of("why", "分镜表不存在: " + sb));
         Map<String, Object> doc;
         try {
@@ -43,14 +46,22 @@ public final class ReferenceGraph {
         // ① 镜头 id 唯一
         List<Object> shots = Json.arr(doc, "shots");
         Set<Object> ids = new HashSet<>();
+        int idx = 0;
         for (Object o : shots) {
+            idx++;
             // B14：非对象元素不得强转（旧实现 → CCE 冒到 action ERROR，看不出是哪一镜坏）
             if (!(o instanceof Map<?, ?> m)) {
                 errors.add("shots 元素不是对象（分镜表结构非法）: " + clip(o));
                 continue;
             }
             Object id = m.get("id");
-            if (id != null && !ids.add(id)) errors.add("镜头 id 重复: " + id);
+            // 缺字段恰恰是"表结构非法"要抓的情形（同段对"元素不是对象"就是显式报错）——
+            // 旧实现 id==null 直接跳过，重复 id 与缺 id 都成了静默无事。
+            if (id == null) {
+                errors.add("shot " + idx + " 缺 id 字段（分镜表结构非法）");
+                continue;
+            }
+            if (!ids.add(id)) errors.add("镜头 id 重复: " + id);
         }
         out.put("shots", shots.size());
 
@@ -65,7 +76,12 @@ public final class ReferenceGraph {
                 if (!(d instanceof Map<?, ?> dm)) continue;
                 Object who = dm.get("who");
                 dialogues++;
-                if (who != null && !chars.containsKey(String.valueOf(who))) {
+                if (who == null) {
+                    // 缺 who 不是"没这句台词"，是表结构非法：旧实现跳过 → 悬空角色查不出来
+                    errors.add("台词缺 who 字段（shot " + shot.get("id") + "，结构非法）");
+                    continue;
+                }
+                if (!chars.containsKey(String.valueOf(who))) {
                     errors.add("台词引用未声明角色: " + who + "（shot " + shot.get("id") + "）");
                 }
             }
@@ -90,9 +106,16 @@ public final class ReferenceGraph {
                             continue;
                         }
                         Map<String, Object> c = castMap(cm);
-                        long shot = Json.longOr(c, "shot", -1);
-                        if (shot > shots.size()) {
-                            errors.add("剪辑单引用不存在的镜头: shot " + shot + "（分镜表只有 " + shots.size() + " 镜）");
+                        Object so = c.get("shot");
+                        if (!(so instanceof Number sn)) {
+                            // 缺省 -1 且只判 shot > size：缺字段/负数/0 全被放过——缺字段正是结构非法要抓的
+                            errors.add("剪辑单 clip 缺 shot 字段或类型非法（结构非法）: " + clip(so));
+                        } else {
+                            long shot = sn.longValue();
+                            if (shot < 1 || shot > shots.size()) {
+                                errors.add("剪辑单引用不存在的镜头: shot " + shot
+                                        + "（分镜表只有 " + shots.size() + " 镜）");
+                            }
                         }
                         Object src = c.get("src");
                         if (src != null) {

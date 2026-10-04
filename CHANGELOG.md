@@ -1,0 +1,33 @@
+# CHANGELOG —— prodline-java 新特性/修复日志
+
+> 本文件承接特性与修复的历史记录（README 只保留特性与操作手册）。
+> 协议面文件，同样受自检 T20 洁净约束（零盘符、零具体项目名）。
+
+## 2026-10-04
+
+- **watch 全自动托管（独立于沙箱）**：哨兵模式 `watch --ensure --plan <工单>`——短命进程，扫工单里每个 profile 的未完成 run：有且锁空闲才拉起 `run --continue` 陪跑，处理完即退出；**没任务秒退（自动销毁），绝不空转常驻**。防叠加判据用 run.lock 的 OS 级 FileLock（进程死 OS 自动释放）＋`probeLockFree` 探活；`ensureGate` 决策表：无任务=0 / 锁被持或判不了=1（保守防叠加，两方向错代价不对称时偏向不拉起）/ 红灯 FAILED=3（**哨兵不自动重烧 GPU**——修输入是人工领域，与 watchDecision rc=1 同哲学）/ 锁空闲 RUNNING=2 拉起续跑。工单读取 `readPlanFile` 支持多行（# 注释、空行跳过）＋编码自适应（UTF-8 严格解码优先，非法序列回退 GBK——兼容 cmd echo 落盘）＋BOM 剥离。配套资产：`install-watch-task.cmd`（一次性装 Task Scheduler 任务 PRODLINE_Watch，每 10 分钟，宿主 svchost 不在 agent 进程树，关会话照跑）、`uninstall-watch-task.cmd`、`watch-sentinel.bat`（ASCII 启动器，输出落 watch-task.log）、`watch-plan.txt`（工单模板）。日常挂单=往工单追加 profile 绝对路径，哨兵 10 分钟内自取，**全程无人工按钮**；唯一一次人工动作是安装（沙箱内 schtasks 被本机安全策略拉黑，属硬边界）。崩溃/断电/会话被杀 → 10 分钟内自动从断点接上。自检 T45 扩至 118 项（+10：工单读取×4 / 锁探活×3 / 门控×3），实测 119 通过 0 失败；哨兵三场景冒烟全过（注释工单秒退 rc0 / 坏工单报错跳过 rc0 / 真实 profile 无未完成 run 跳过 rc0）。（本次）
+- **README 新增「⚡ 大内存杠杆」节**：标注 64G 内存的三处用满点——h3native（ComfyUI `--disable-mmap` 权重全量驻 RAM ＋ `--lowvram` 按层进显存）、upscale.postprocess 的 `tile` 旋钮（flow.args 覆盖，内存峰值换速度，出厂默认 384 不动）、queue/infra 多服务常驻。（本次）
+- **运行治理层（引擎之上）落地**：新增 `RunRegistry`——run.json 运行登记（runId/flow/profileSha/status/pid）、可续跑扫描（RUNNING/FAILED=可续，DONE=不可续，无登记只提示不自动接）、profileSha 配置指纹（`Json.canonical` 键序无关规范序列化 + SHA-256，改了配置不自动续旧断点）、watch 重启决策表（rc0 收工 / rc1 红灯转人工 / rc2·rc4 配置错误 / 崩溃·锁占用有额度重启）。CLI 已接线：`run --continue/--fresh` + run.json 登记/收尾 + `watch` 命令（子进程拉起 `run --continue`，决策表驱动重启）。自检新增 T45 共 11 项（总数 108）。分层共识：服务守护（keeper/infra）守护长跑 GPU 服务，运行治理层守护 run 进程，引擎只跑一次 run。架构评审由「TimeYes·AI 架构师」专家参与定稿；设计参照 conductor-oss（32.2k★）/ PowerJob（7.8k★）/ xxl-job（30.6k★，GPL 仅思想）。
+- **README 重构**：改为「特性＋操作手册」最简结构，历史叙事移入本文件。（本次）
+- **全量搬迁收官**：旧协议 18 插件/30 命令全部迁入 Java 引擎，action 达 91 个；自检扩至 97 条，新增 T41 搬迁覆盖总闸（旧协议命令必须全部已注册，防漏注册）。对照明细见 `能力搬迁对照.md`。
+- **新插件入库**：qc（成片质检 L1–L5）、erase（幻觉文字检测/擦除）、watermark（水印自查/去除）、refs（参考图/参考音）、drama（漫剧适配六项：显存守卫/运动量/无脸豁免/文字保护/画风态/视差层）、bootstrap（装机四动词）、infra（托管运维三动词）、queue（串行队列守护）、flowrun（全流程编排）、deliver（交付打包＋AI 标识）；upscale 自旧协议搬迁（空放大/闪烁/超分/后处理）。
+- **h3native 扩展**：`h3native.generateBatch` 批量出片动作接入，可挂 drama-episode-voice 流。
+- **标准流修复**：drama-episode 的 audio 死链（原等一个从没人发的事件，改等 `stage.g1.done`）；g2 口径统一（expectedCount=0 只查存在与新鲜度，精确对账走 flow.args 覆盖）；drama-episode-voice 的口型三阶段移出默认结构、进 extendAllow 白名单（消除「出厂默认必违反能力契约、静默降级出无口型成片」的结构缺陷）。
+- **flows/_deprecated/ 落地**：历史流（ep1-native 等）移入存档子目录，不再被 `prodline flows` 列出或选用（目录只扫一层是机制保证）。
+- **仓库清洁**：移除根目录调试残留（复检 payload、cross-check 日志）与临时脚本目录（tmpdbg/tmpdbg3，含误入库的调试 Java 与测试图）；`.gitignore` 收紧为 `tmpdbg*/`＋`_cc_*.log`。配套规则：本协议仓库内禁止落临时脚本，临时产物一律不入库。
+- **推翻历史结论**：「本机 JDK 正则引擎不可信」实为旧哨兵用 `matches()` 写错所致；T12 现按 `find()`/`matches()` 双语义实测绿。「产线代码零正则」纪律保留（手工解析更可控，不是为绕 JDK）。
+
+## 2026-10-03（仓库首日，V1–V4 复检轮）
+
+- **引擎诞生**：cordis4j 内核＋事件驱动工作流＋能力插件（ledger/exec/v41/gates/archive）＋G1–G3 门禁＋台账证据链＋11 项自检全绿。
+- **标准编排资产化**：flows/ 升为系统资产＋守门 lint（R1–R6）＋`--allow-adhoc` 显式放行＋未声明 flow 拒跑（fail-closed）；`flow.list/resolve/lint` 成能力。
+- **gates.requires**：创意内容包存在性检查（取优自 prodline-capability flow-run 契约）；`run --only` 单阶段、`--dry-run` 零副作用演练。
+- **h3native 插件**：H3 原生 ComfyUI 线接入（模板变量替换 → /prompt 提交 → /history 轮询收产物；基准实测 992s/124f）。坑位备忘：ComfyUI 启动须带 `--lowvram --disable-mmap`；SageAttention 在 12GB lowvram 下反慢 2.5–3 倍（勿开）；EasyCache 为内核自带；API 格式=字典式；出片用 VHS_VideoCombine（SaveVideo 的 format 是 DynamicCombo 需显式值）。
+- **resume/verify 语义收口**：resume 双形态（runDir/runId 自动拼）；只有真实 PASS 算完成（assumed-pass 不毒化）；verify/board 与 run 共用 profile 注入逻辑（修「能跑不能验」）；failOverridden 降级不可交付；optional 豁免判据统一；run.lock OS 级。
+- **tomato 插件**：叙述者口呼禁名 spokenForbidden；tomato.uat UAT 必检门禁（报告在位＋不过期＋放行结论）；tomato.knowledge/tool 专家知识库 vendored（52 references＋22 诊断脚本）＋白名单工具调用。
+- **协议洁净 T20**：协议面零盘符、零具体项目名机判哨兵，扫描面扩至 src/＋profiles/＋flows/＋根目录 *.md。
+- **多轮复检修复**：退出码语义（未知子命令=2、list 装配失败=2、board 结论与退出码同判据）、flag 重复/缺值报错、占位符三处统一（收集器/替换器/转义同构）、JSON 加固、G0 边界匹配、批量产出假绿修复等。
+
+## 2026-10-02（前置调研）
+
+- 番茄平台小说判据调研定案：字数=含符口径（单章 [1000,50000]、标准 ≥2200）、污染黑名单、章末钩子、日额度——后续内化为 tomato 插件的机判门禁。

@@ -3,7 +3,7 @@
  "_note": "标准编排资产（系统侧）：GSV 音色 + 字幕对齐路线。与 drama-episode.v1（EdgeTTS 混音、无字幕）并列——一条流=一种生产路线，项目用 flow.name 选。2026-10-04 立：起因是标准编排里根本没有字幕环节（剪辑单长期只能手写『字幕: 待烧录』），音色与字幕一直靠项目侧临时脚本补，不属于系统。角色与口音一律由项目侧 voiceMap/音色设计表驱动，本流不含任何角色或方言。",
  "name": "drama-episode-voice",
  "version": "v1",
- "title": "单集正片标准链（音色版）：创意包检查→G0→出片→时长门禁→参考图台账→逐句合成→整轨混音→音频门禁→拼接→字幕生成→字幕烧录→成片门禁→归档",
+ "title": "单集正片标准链（音色版）：创意包检查→G0→出片→时长门禁→参考图台账→逐句合成→整轨混音→音频门禁→拼接→字幕生成→字幕烧录→成片门禁→归档（口型为 extendAllow 白名单扩展）",
  "required": [
    "creative",
    "g0",
@@ -18,10 +18,14 @@
    "g3"
  ],
  "extendAllow": [
+   "lipsync_plan",
+   "lipsync_batch",
+   "lipsync_merge",
    "g4",
    "archive",
    "archive_audio"
  ],
+   "_note_lipsync": "2026-10-04 修「出厂默认必违反能力契约」：原先 lipsync_plan / lipsync_batch / lipsync_merge 三阶段都写在默认结构里且 optional=true，而 lipsync_merge 的 shots 出厂值是空数组 —— LipsyncPlugin.merge 遇 shots.isEmpty() 直接 FAIL（这是对的），叠加 optional ⇒ 每次 FAIL→降级 SKIP，@@paths.lipsyncMergedDir 无人生成，final 仍照跑并产出没合口型的成片，且没人会看到红灯。现把这三阶段移出默认结构、只留在 extendAllow 白名单：要上口型的项目**必须显式提供**（在 profile 的 workflow.stages 里补三阶段，带真实 shots、waits 与 action），lint 白名单放行、R4 仍不许削弱依赖；默认不启用时 final 的 clipsDir 指向 @paths.shotsDir（原始素材）——「没做口型」从此是显式的，不再伪装成「做了但没人看见失败」。（说明：备注里不要直接写 paths 占位符的字面形状——标准流的键收集器会把它当成真引用，备注提一句就害得每个 profile 都要多填一个绑定键；要写就转义一层。）",
  "stages": [
    {
      "id": "creative",
@@ -122,59 +126,6 @@
      ]
    },
    {
-     "id": "lipsync_plan",
-     "action": "lipsync.plan",
-     "args": {
-       "timeline": "@paths.timeline",
-       "lineAudioDir": "@paths.voiceOutDir",
-       "outDir": "@paths.lipsyncAudioDir",
-       "listOut": "@paths.lipsyncList",
-       "videoPattern": "@paths.videoPattern",
-       "ffmpeg": "@paths.ffmpeg",
-       "gapSec": 0.35,
-       "leadSec": 0.3
-     },
-     "_note": "按时间轴切出每镜驱动音频（与音轨/字幕同源）+ 出口型清单。镜→句映射 shotMap 由项目侧 flow.args 提供（系统不替项目猜哪句属于哪镜）",
-     "optional": true,
-     "waits": [
-       "stage.voice_mix.done"
-     ]
-   },
-   {
-     "id": "lipsync_batch",
-     "action": "lipsync.batch",
-     "args": {
-       "list": "@paths.lipsyncList",
-       "python": "@paths.lipsyncPython",
-       "pluginsDir": "@paths.lipsyncPluginsDir",
-       "projectRoot": "@paths.projectRoot",
-       "outdir": "@paths.lipsyncOutDir",
-       "model": "1.6",
-       "steps": 20,
-       "guidanceScale": 1.5
-     },
-     "_note": "逐镜口型重绘（GPU）。口型必须发生在拼接之前——素材里人物何时张嘴由生成时决定，挪配音位置治不了，只能按音频重画嘴部",
-     "optional": true,
-     "waits": [
-       "stage.lipsync_plan.done"
-     ]
-   },
-   {
-     "id": "lipsync_merge",
-     "action": "lipsync.merge",
-     "args": {
-       "lipsyncOut": "@paths.lipsyncOutDir",
-       "sourcePattern": "@paths.videoPattern",
-       "outDir": "@paths.lipsyncMergedDir",
-       "shots": []
-     },
-     "_note": "口型产物 + 未处理镜头合并成完整镜头集（无台词镜原样复制），输出沿用源素材文件名——拼接侧只需把 shotsDir 指过来",
-     "optional": true,
-     "waits": [
-       "stage.lipsync_batch.done"
-     ]
-   },
-   {
      "id": "g2",
      "action": "gates.audioSegments",
      "args": {
@@ -197,9 +148,10 @@
    {
      "id": "final",
      "action": "edit.assemble",
+     "_note": "默认拼 @paths.shotsDir（原始素材）。启用口型扩展（extendAllow 的 lipsync_merge）后，把这里改成 @@paths.lipsyncMergedDir —— 那句「口型没做 = 不许出片」的约定才真正落地（写 @@ 是**转义**：说明文字里的占位符不算引用，否则每个 profile 都会被多要一个绑定键）。",
      "args": {
        "edl": "@paths.edl",
-       "clipsDir": "@paths.lipsyncMergedDir",
+       "clipsDir": "@paths.shotsDir",
        "clipPrefix": "@paths.shotPrefix",
        "clipSuffix": "@paths.shotSuffix",
        "audio": "@paths.mixedAudio",

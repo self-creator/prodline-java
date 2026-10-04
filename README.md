@@ -1,285 +1,215 @@
-# prodline-java —— 事件驱动的产线工作流（能力插件化）
+# prodline-java —— 事件驱动的产线工作流引擎
 
-> 把散落的能力收拢成**可插拔插件 + 项目级 profile + 事件通知驱动的工作流**。  
-> 内核用现成的 [cordis4j](https://github.com/1na-ko/cordis4j)（MIT，JDK21，零第三方依赖）。  
-> **不动现有产线**：Python 脚本（v41_drama.py 等）原样保留，本产线只做编排与门禁。
+把散落的能力收拢成**可插拔插件 + 标准编排资产 + 事件驱动工作流**。
+内核用现成的 [cordis4j](https://github.com/1na-ko/cordis4j)（MIT，JDK21，零第三方依赖）。
+项目只做配置，不改引擎；任何项目可直接复用。
 
-```
-┌────────────────────────────────────────────────────────────────┐
-│ 项目 profile（产线/_project_data/prodline-ep1.json）             │
-│   路径 / runTag / 规格 / 门禁阈值 / workflow.stages(事件等待关系) │
-└──────────────┬─────────────────────────────────────────────────┘
-               ▼
-┌─ kernel ────────────────────────────────┐  ┌─ workflow ──────────────────────────┐
-│ CapabilityLoader（拓扑排序/失败隔离）    │  │ WorkflowEngine（事件通知驱动状态机）  │
-│ EventBus（单线程分发,通配订阅,线程断言）  │◄─│ Ledger（意图先落/结果后补/异常判定）  │
-│ CapabilityContext（cordis4j 服务容器）   │  └─────────────────────────────────────┘
-└──────────────┬──────────────────────────┘
-               ▼ capability 插件（一个能力 = 一个类）
-   ledger │ exec │ v41(包装现有Python产线) │ gates(G1/G2/G3) │ archive
-```
+## 特性
 
-## 目录
+| 特性 | 说明 |
+| --- | --- |
+| 能力插件化 | 24 个插件、91 个 action，一个能力一个类，互不影响；`prodline list` 一眼看全 |
+| 标准编排资产 | 工作流结构（stage DAG）在 `flows/*.json`，受仓库管控；项目 profile 只声明「用哪条流」＋填路径参数 |
+| 事件驱动 | 每个 stage 通过后发 `stage.<id>.done`（失败发 `.failed`），下游写 `waits` 即被唤醒，无硬编码顺序 |
+| 门禁体系 | G0–G4 成片门禁＋番茄小说门禁＋质检/擦字/水印等门禁族，全部可单测 |
+| 可靠运行语义 | fail-closed／意图先落结果后补／断点续跑／run 级文件锁／交付总闸 verify／四态结论（PASS/FAIL/SKIP/ERROR） |
+| 自定义工作流放开 | 三种形态任选（见下），完全自定义只需加 `--allow-adhoc` |
+| 新项目一键接入 | `prodline init` 生成标准目录树＋守护三件套 |
+| 协议可复用 | 协议面零盘符、零具体项目名（自检 T20 机判，违例即红），换项目/换平台只换配置 |
+| 运行治理层 | run.json 运行登记＋`--continue` 自动续跑＋`watch` 进程守护（崩溃自动拉起、红灯转人工）；与服务守护（keeper/infra）分层互补 |
 
-```
-prodline-java/
-├── build.sh / build.cmd        编译 + 跑自检（改了必须实跑）
-├── lib/cordis4j-core-0.4.2.jar 内核
-├── profiles/example-ep.json    通用示例 profile（占位路径）
-├── src/prodline/
-│   ├── Main.java               CLI: list / selftest / doctor / run / verify
-│   ├── kernel/                 装载器 / 事件总线 / 上下文 / 插件接口
-│   ├── workflow/               工作流引擎 / 台账
-│   ├── plugins/                能力插件（ledger/exec/v41/gates/edit/tomato/scaffold/archive）
-│   ├── selftest/SelfTest.java  11 项自检（零 GPU/零网络/零子进程）
-│   └── util/                   Json(手写) / Proc(ffmpeg 实测/MD5)
-```
+## 操作手册
 
-## 🚀 新手指南：从一个创意到成片，你要做的其实很少
-
-> 原则：**你只做三件事——拍板、投喂、验收**。其余全部由 agent ＋ 产线自动完成，每一关都有证据留痕。
-
-### 第 0 步 · 开项目（一次性，1 分钟）
-
-你说一句创意（例："写个守灯人题材的男频漫剧"），agent 会：
+### 0) 构建与自检（改动后必跑）
 
 ```bash
-prodline init --projectRoot "<父目录>/<新项目>" --slug <ascii名>
-```
-
-→ 自动生成**标准目录**（编剧/分镜/角色卡/场景库/配音/成片…）＋守护三件套。  
-→ **你只做一件事**：双击生成的 `install_task_<slug>.cmd`（装 10 分钟巡检，服务死了自动拉起）。
-
-### 流程 A · 写小说（你出创意，门禁保质量）
-
-| 谁     | 做什么                                                                                          |
-| ----- | -------------------------------------------------------------------------------------------- |
-| **你** | 拍板题材/书名/大纲方向；验收成稿                                                                            |
-| agent | 调研选题 → 立细纲与台账 → 逐章写正文 → 每写完跑一次 `prodline run --profile 产线/_project_data/prodline-novel.json` |
-| 产线    | **tomato 四门禁自动把关**：字数（番茄含符口径）/污染（术语泄漏·对读者喊话）/章末钩子/切片日额度 → 全绿才生成 `上传件/`（按日切片）与 `阅读件/`（全本）     |
-| 你拿到的  | `上传件/*.md` 直接传平台；`阅读件/` 供审查；红灯=agent 修完重跑，坏章节进不了切片                                           |
-
-### 流程 B · 漫剧出片（你投喂图，门禁保成片）
-
-| 谁     | 做什么                                                                                                                                                               |
-| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **你** | 在豆包/即梦按提示词清单出**定妆照与场景图**，丢进 `角色图库/`；验收成片                                                                                                                          |
-| agent | 验收归档（终选进 `角色卡/`、`场景库/`，带字道具出无字底图本地刻）→ 写 `分镜/storyboard-ep1.json` ＋ `剪辑单.json` ＋ profile                                                                           |
-| 产线    | `prodline run` 一键：**G0 分镜前置门禁**（锚点/素材齐备，不烧卡先拦）→ 逐镜生成 → G1 时长对账 → G4 引用图 → 混音 → G2 音段核验 → 按剪辑单拼接 → **G3 成片硬门禁**（音画差≤0.5s/分辨率/素材版本戳）→ 成片自动落 `成片/EP1/`、混音落 `配音/EP1/` |
-| 你拿到的  | 成片 mp4 ＋ HTML 看板 ＋ verify 报告（含"本次没证明什么"）；任一门禁红 = 不出片，agent 修完重跑（断点续跑，不重出全片）                                                                                       |
-
-### 常用命令（就这五条）
-
-```bash
-prodline init   --projectRoot <根> --slug <名>   # 新项目一键接入
-prodline run    --profile <p.json>               # 跑一次工作流（会触发真实生产）
-prodline verify --profile <p.json> --runDir <…>  # 交付总闸（含"本次没证明什么"）
-prodline board  --profile <p.json> --runDir <…>  # 生成 HTML 看板
-prodline list / selftest / doctor                # 看能力 / 自检 / 体检配置
-```
-
-> 换平台（番茄→其他平台 / 即梦→其他视频源）：**复制一份 profile 换门禁 action 与路径即可，引擎不动**。细则见文末 61/62 号文档链接。
-
-## 三分钟上手
-
-```bash
-# 1) 编译并自检（任何改动后必须重跑；11 项全绿才许用）
 bash build.sh
-
-# 2) 看有哪些能力
-java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main list
-
-# 3) 项目配置体检（路径/服务是否就位）
-java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main doctor --profile <项目>/产线/_project_data/prodline-ep1.json
-
-# 4) 跑一次工作流（会触发真实 GPU 生产！）
-java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main run --profile <...>/prodline-ep1.json
-#    断点续跑: --fromStage audio（之前的 stage 记 assumed-pass）或 --skip gen,g1
-#    只跑一段:  --only g0（调试门禁；其余 stage 记 SKIP 让路，waits 链不断）
-#    零副作用演练: --dry-run（不建 runDir 不写台账——验证动作注册/waits 拓扑并打印计划）
-
-# 5) 交付前总闸（不达标不得交付——EP1 v1 的教训）
-java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main verify --profile <...> --runDir <runsDir>/<runId>
 ```
 
-## 🔒 编排是系统资产，项目不得随便改（2026-10-03 新增约束）
+判据：输出的最后一行 `(执行 N/M)` 里 N 必须等于 M，且失败数为 0。
+M 写死在 `SelfTest.EXPECTED_CHECKS`；改了断言就按输出提示同步数字。自检零 GPU、零外部网络。
 
-> 起因：早期把整个 `workflow.stages` DAG 写在项目 profile 里 → 每个项目抄一份、顺序随便调、  
-> 门禁随便拿掉，「标准工作流」退化成人人可改的配置，与手工拼装没有区别。现已收紧：
-
-| 层                                       | 放什么                                                                     | 谁改                   |
-| --------------------------------------- | ----------------------------------------------------------------------- | -------------------- |
-| **编排结构**（stage DAG／必经阶段／依赖／顺序）          | `flows/<name>.v<n>.json`（仓库内，`_schema: prodline-java/flow-template/v1`） | 改必须走仓库改动＋自检，所有人共用同一份 |
-| **项目数据**（paths、runTag、参数微调 `flow.args`） | 项目侧 `产线/_project_data/*.json`                                           | 项目随便填                |
-
-profile 只声明「用哪条流」，编排由引擎注入：
-
-```json
-{ "flow": { "name": "trailer", "version": "v1",
-            "args": { "postprocess": { "tile": "512" } } } }
-```
-
-**守门规则**（`flow.lint`，任一命中即拒绝开工，`flow-drift`）：
-
-| 规则 | 拦什么                                     |
-| -- | --------------------------------------- |
-| R1 | 缺必经阶段（未跑超分／空放大验收／伪字扫描就出片）               |
-| R2 | 凭空新增非白名单阶段（可用标准流的 `extendAllow` 显式开放）   |
-| R3 | 同一阶段 action 被改写（把 `exec.run` 换成别的实现）    |
-| R4 | 依赖被削弱（删掉 `waits` 绕过前序门禁）                |
-| R5 | 顺序漂移（阶段相对次序与标准流不一致）                     |
-| R6 | 用了未注册的 action（拼写错误的 action 不得静默变成 SKIP） |
-
-- 查看可用标准编排：`prodline flows`
-- 临时用自带编排：**默认拒跑**，须显式 `--allow-adhoc`（会打印 `[GUARD] ACCEPT mode=adhoc warning=…` 留痕）
-- 编排也能被调用：`flow.list` / `flow.resolve` / `flow.lint` 三个 action（可作为工作流的阶段）
-- ⚠️ 改了 `flows/` 必须重跑 `bash build.sh`（会拷进 `out/flows`）；副本过期时引擎会主动告警，  
-  避免「改了编排却静默读到旧版」
-
-## 工作流怎么配（项目侧，一份 JSON）
-
-每个 stage 四要素：`id` / `action`（能力插件注册的 action）/ `args` / `waits`（等待的事件）。  
-**事件通知驱动**：引擎在每个 stage 通过后发 `stage.<id>.done`（失败发 `stage.<id>.failed`），  
-下游 stage 的 `waits` 写 `["stage.gen.done"]` 即被事件唤醒——没有硬编码顺序。  
-action 里也可以用事件总线发自定义事件（如 `gate.g1.passed`），别的 stage 等它即可。
-
-- `args` 里写 `"@paths.shotsDir"` 可引用 profile.paths（同一份路径只存一处）；
-- `optional: true` 的 stage 失败 → 降级 SKIP 继续跑（台账留痕）；
-- 自定义 stage 不用写 Java：用 `exec` 插件 `{"action":"exec.run","args":{"cmd":[...],"expectExists":[...]}}`；
-- 新能力 = 新写一个 `Capability` 实现加进 Main 的清单（一个能力一个类，互不影响）。
-
-## 门禁（58 号文档 §4 的落地）
-
-| 门禁 | action                | 拦什么                                                                                                               |
-| -- | --------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| G1 | `gates.shotDurations` | 逐镜实测时长落台账（缺镜文件 FAIL；偏差>15% 记账不拦）                                                                                  |
-| G2 | `gates.audioSegments` | 音段数量/新旧/命名（旧残留必现形——EP1 音轨混入旧剧声的教训）                                                                                |
-| G3 | `gates.final`         | 成片硬门禁：音画时长差≤tolerance、分辨率、字幕存在、**素材版本戳**（分镜表+角色定妆照 md5，防"旧脸进成片"复发）、whisper 台词比对（可选，requireWhisper=true 时缺转写=FAIL） |
-
-**素材版本戳**：首次 G3 通过后，把台账里的 `assetStamp` 回填进 profile 的  
-`workflow.stages[g3].args.expectedAssetStamp`；此后任何定妆照/分镜表变动都会被 G3 拦下。
-
-## 内核纪律（为什么这样设计）
-
-1. **fail-closed**：能力装配失败不开工、门禁失败不出片、台账 ABSENT/坏行不读成"没问题"；
-2. **意图先落、结果后补**：每个 stage 开跑前写 intent，所有分支补 result——  
-   "有开始无结果"是可判定异常；重复结果、孤儿结果同报；
-3. **重复注册必报错**：action/服务重名绝不静默覆盖（行为不得依赖装载顺序）；
-4. **循环依赖直接报错**；单插件失败被隔离，依赖者连带跳过、无关者照常；
-5. **事件分发单线程**：外来线程直接 dispatch 会抛（有反向自检钉住）；
-6. **四态结论**：PASS/FAIL/SKIP/ERROR 互异，"什么都没发生"与"一切正常"长得不一样。
-
-## ⚠ 本机环境坑（重要）
-
-**本机 JDK 21（release 元数据 = Microsoft 正版 build）的正则引擎不可信**，稳定复现：  
-`Pattern.groupCount()` 不存在；特定 pattern/输入组合（如 `^([0-9]+)_` 匹配 `"12_ab"`）**静默返回 false**  
-（量词+下划线组合异常，find() 正常，其余组合多数正常）——极易误判成代码 bug。  
-处置：**产线代码零正则**（文件名/ffmpeg 输出全手工解析）；`gates.audioSegments` 用前缀+数字中缀+后缀识别音段；  
-SelfTest **T12 是哨兵**（本机预期红，消息已写明是环境问题非代码问题；换干净 JDK 对照即绿）。  
-是否重装 JDK：**不必动现有 jdk-21**（prodline 已绕开全部雷区）；需要确定性时并行装 Adoptium JDK 到新目录做对照实验，勿覆盖。
-
-## 门禁一览（G0–G4，全部可单测，见 SelfTest）
-
-| 门禁     | action                 | 拦什么                                                                                                                                    | 时机                     |
-| ------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| **G0** | `gates.storyboard`     | 分镜质量与素材齐备：角色锚点空/缺 visual/frames<=0/缺 visualBasis(协议v2)/**角色卡·场景库缺图**                                                                   | **gen 之前**（风险前移：不烧卡先拦） |
-| **前置** | `gates.requires`       | **创意内容包存在性**（取优自 prodline-capability flow-run "check" 契约）：`requires` 列表任一路径不存在 → FAIL 并**列出全部缺失项**——最便宜的检查放工作流最前，缺剧本/分镜/角色表/定妆照一律不启动后续 | **工作流第一段**             |
-| G1     | `gates.shotDurations`  | 逐镜实测时长落台账（缺文件才拦）                                                                                                                       | gen 后                  |
-| G4     | `gates.referenceGraph` | 引用合法性：重复 id/悬空角色/越镜/未声明场景                                                                                                              | gen 后                  |
-| G2     | `gates.audioSegments`  | 音段数量/新旧/未打标残留                                                                                                                          | audio 后                |
-| G3     | `gates.final`          | 成片硬门禁：音画差/分辨率/字幕/素材版本戳/whisper                                                                                                         | 交付前                    |
-
-G0 输出 `storyboardStamp`（分镜 md5），与 G3 的素材版本戳同一思路：**gen 吃的分镜必须和验收时一致**。
-
-## tomato 插件：番茄平台小说门禁（平台判据引擎化）
-
-写小说的默认工作流（项目侧 `产线/_project_data/prodline-novel.json`；换平台=复制 profile 换门禁 action，引擎不动）：
-
-```
-g_wc(字数) ─┐
-g_pol(污染) ─┼─→ upload(重建日切片) → g_quota(日额度) → reader(全本合成)
-g_hook(钩子)─┘
-```
-
-| action               | 平台判据（2026-10-02 调研定案）                                                                                                                                     | 失败语义       |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| `tomato.wordCount`   | 含符口径（剔空白计数，**章标题计字**）；单章 [1000,50000]、标准 ≥2200                                                                                                            | FAIL       |
-| `tomato.pollution`   | 叙述层术语泄漏（17 词黑名单，引号内台词合法；「钩子」带上下文判据——"挂在钩子上的布"不误报）/对读者喊话/**叙述者口呼禁名**（`spokenForbidden`：第一人称叙述者不得出口的名字清单，只拦"我说：…"引语，他人说/文书引用合法——台账禁呼名类硬约束的机判化）；半角引号=排版卫生仅警告 | FAIL       |
-| `tomato.chapterHook` | 章末钩子存在性（启发式软指标，requireHook=true 升级 FAIL）                                                                                                                  | 默认 PASS+数据 |
-| `tomato.dailyQuota`  | 上传切片 ≤9500 字/份（Lv.0/1 每日额度保守值）                                                                                                                            | FAIL       |
-| `tomato.uat`         | **UAT 必检**：`uatDir` 下最新复检报告（文件名含 `reportKeywords`）必须 ① 在位 ② 比正文最新修改新（"有修改必全量复测"铁律）③ 最终结论含 `verdictTerm`（默认"放行"，"不放行"FAIL）。无在位且不过期的复检报告 → 不许重建上传件/交付       | FAIL       |
-
-| `tomato.knowledge` | **专家知识库随插件走**：vendored `knowledge/tomato/`（SKILL.md＋52 份 references 七大组＋22 个诊断脚本）。校验在位并输出资源地图——写作 agent 照单读：开书前 B 组/写正文前 C 组/长篇续航 D 组/运营合规 F·G 组 | PASS（库缺失 FAIL） |  
-| `tomato.tool` | 白名单调用 22 个诊断脚本（`tool` 名必须实存且纯 ASCII 标识符；toolArgs 透传），证据进台账 | 退出码非 0 FAIL |
-
-E2E 实证（实测样本 79 章 / 210,278 含符）：knowledge → 三查 PASS → upload 28 份 → quota PASS → reader 合成，工作流 DONE。
-
-## h3native 插件：H3 原生 ComfyUI 线（2026-10-03 基准验证后接入）
+### 1) 看能力 / 看编排 / 体检
 
 ```bash
-# 项目侧模板（API 字典式 JSON，含 $PROMPT/$SEED/$REF_IMAGE/$WIDTH/$HEIGHT/$LENGTH/$PREFIX 占位）
-#   参考：项目侧 产线/_project_data/h3native_template.json；示例 profile：profiles/example-h3native.json
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main list      # 已装配插件与全部 action
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main flows     # 可用标准编排
+java -cp "out;lib/cordis4j-core-0.4.2.jar" prodline.Main doctor --profile <p.json>   # 路径与服务体检
 ```
 
-
-
-| action              | 干什么                                                                                                                                                                          | 失败语义                                            |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `h3native.generate` | 读项目侧 API 工作流模板（$TOKEN 变量替换）→ POST ComfyUI `/prompt` → 轮询 `/history/{id}` 至完成 → 收产物文件清单。args：`comfyUrl` / `templatePath` / `vars{}` / `timeoutSec`（默认 3600）/ `pollSec`（默认 20） | 模板缺失/HTTP 非 200/执行 error/超时 → FAIL（fail-closed） |
-
-背景与基准（详见项目侧性能调研报告 2026-10-03）：本机 ONNX 分片流式管线 11.1 分钟/秒视频；H3 原生 ComfyUI（int8_convrot + Turbo LoRA + EasyCache + `--lowvram --disable-mmap`）实测 992s/124f@1344×768（10 步）——单段 3×，4 步阶梯 5–6×。  
-**坑位备忘**：ComfyUI 启动必须带 `--lowvram --disable-mmap`；SageAttention 在 12GB lowvram 下反慢 2.5–3×（勿开）；EasyCache 为 ComfyUI ≥0.3x 内核自带；API 格式=字典式 `{id:{class_type,inputs}}`；VHS_VideoCombine 出片（SaveVideo 的 format 是 DynamicCombo 需显式值）。
-
-## scaffold 插件：新项目一键接入（62 号《项目目录约定》的通用实现）
+### 2) 新项目接入（一次性）
 
 ```bash
-prodline init --projectRoot "<父目录>/<新项目>" --slug <ascii名>
+prodline init --projectRoot <父目录>/<新项目> --slug <ascii名> [--repo <守护启动器仓库目录>]
 ```
 
-一条命令生成：**标准验收目录树**（编剧/分镜/角色卡/角色库/场景库/道具定稿/配音/成片/封面/上传件/阅读件/90-归档-废弃 ＋ 产线运行态）＋ **守护三件套**（项目 `_restart_service.py`、`_project_data/boot.json`、仓库内 `<slug>_boot.py` ASCII 启动器＋项目内字节级副本）。幂等可重跑；slug 必须纯 ASCII（本机 GBK 坑）。之后用户双击生成的 `install_task_<slug>.cmd` 装巡检任务。
+生成标准目录树（编剧/分镜/角色卡/场景库/配音/成片…）＋守护三件套。
+之后双击项目内生成的 `install_task_<slug>.cmd` 装巡检任务（服务死了自动拉起）。
 
-## edit 插件：剪辑单文件化（59 号报告 §5-⑤ 落地）
+### 3) 跑工作流
 
-拼接顺序不再硬编码——项目侧一份《剪辑单.json》驱动 `edit.assemble`：
+```bash
+prodline run --profile <p.json>              # 实跑（会触发真实生产）
+```
+
+常用开关：
+
+| 开关 | 作用 |
+| --- | --- |
+| `--dry-run` | 零副作用演练：验证动作注册与 waits 拓扑并打印计划，不建 runDir 不写台账 |
+| `--fromStage <id>` | 从某阶段续跑（之前的阶段记 assumed-pass） |
+| `--only <id>[,<id>]` | 只跑指定阶段（其余 SKIP 让路，waits 链不断）；即使已被跳过也会强制真跑 |
+| `--skip a,b` | 跳过指定阶段（写错名字直接退出码 2，不静默忽略） |
+| `--resume <runDir\|runId>` | 按台账重建已完成集合（只信真实 PASS；FAIL/ERROR/SKIP 一律重跑） |
+| `--continue` | 自动发现同配置（profileSha 指纹匹配）的最新未完成 run 并从断点续跑 |
+| `--fresh` | 声明确认全新跑（存在未完成 run 时跳过横幅提示） |
+
+profile 推荐写法（只声明流＋数据，不自带结构；示例见 `profiles/`）：
 
 ```json
 {
-  "episode": "EP1",
-  "接镜匹配": "无",
-  "clips": [ { "shot": 1, "src": "EP001-SC001" }, { "shot": 2 }, ... ],
-  "unusedShots": []
+  "flow": { "name": "drama-episode", "version": "v1",
+            "args": { "g2": { "expectedCount": 12 } } },
+  "paths": { "storyboard": "...", "...": "项目路径与参数" },
+  "runsDir": "runs"
 }
 ```
 
+### 4) 交付验收
 
-规则（协议借鉴 oh-story-dsh /short-drama-edit 0.1.7）：
+```bash
+prodline verify --profile <p.json> --runDir <runsDir>/<runId>   # 交付总闸（全绿=退出码 0）
+prodline board  --profile <p.json> --runDir <runsDir>/<runId>   # HTML 看板（结论口径与 verify 一致）
+```
 
-- 素材镜头**要么进 clips、要么在 `unusedShots` 交代**，两都不是 → FAIL（"没用上的必须写明"）；
-- 镜头重复 / 悬空引用（用了不存在的镜头号）→ FAIL；
-- `edit.assemble` = 校验 → **重编码拼接**（`-c copy` 丢时间戳，禁用）→ 与混音轨 mux → 成片；
-- 纯校验用 `edit.validateEdl`（可单独挂在 gen 之后当 G4 的一部分）。
+要点：
 
-## 与现有产线的关系
+- 只有 **PASS** 算数（SKIP／assumed-pass 不算，进「本次没证明什么」）；
+- 曾 FAIL 后重跑 PASS 会降级为**不可交付（待人工确认）**，历史失败不许静默洗白；
+- run 级文件锁是 OS 级：进程死了自动释放，崩溃后直接 `--resume`，无需手工清锁；
+- resume 复用原 runId（台账连续），verify/board 按 runId 聚合。
 
-- **不动**：`v41_drama.py`、ComfyUI、守护（boot.py）全部原样；
-- `v41` 插件只是子进程包装（`python v41_drama.py gen|audio|final` + `V41_SB` 环境变量），  
-  跑前先探活 ComfyUI（fail-closed）；
-- 项目侧已有脚本（build_upload_md 等）不受影响；正文产线门禁照旧。
+## 标准工作流（flows/）
 
-## 运行语义（verify / resume / lock）
+| 流 | 路线 | 必经阶段 | 可选扩展（extendAllow） |
+| --- | --- | --- | --- |
+| `drama-episode/v1` | EdgeTTS 混音、无字幕 | creative → g0 → gen → g1 → audio → g2 → final → g3 | g4 / archive / archive_audio |
+| `drama-episode-voice/v1` | 音色合成＋字幕对齐 | creative → g0 → gen → g1 → voice_synth → voice_mix → g2 → final → subtitle_build → subtitle_burn → g3 | lipsync 三阶段 / g4 / archive / archive_audio |
+| `trailer/v1` | 预告片/短片：超分 → 空放大验收 → 装配 → 伪字扫描 | creative → postprocess → srcheck → assemble → textcheck | — |
 
-- **可交付判定仅认 PASS**：SKIP（assumed-pass/blocked）一律不算过，进"本次没证明什么"；  
-  **唯一豁免**：`optional=true` 的 stage 失败（SKIP 且 why 含 optional=true）——语义即"失败可继续"。
-- **曾 FAIL 后重跑 PASS**：`failOverridden` 会把该 stage 降级为**不可交付（待人工确认）**——  
-  不允许历史失败被静默洗白。
-- **run.lock**：runDir 下的文件锁（tryLock），双开即退出码 3；**OS 级锁**——进程死（含 kill）自动释放，  
-  崩溃后无需手工清锁，下次 resume 直接可跑。
-- **--resume <runDir>**：从台账重建已完成集合，**仅 status==PASS 才跳过**；  
-  ERROR/SKIP/FAIL 一律重跑并打印重跑清单；resume 复用原 runId（台账连续）。
+- `flows/_deprecated/` 是历史存档：不参与 `prodline flows` 列出与选用。
+- 口型三阶段（lipsync_plan/batch/merge）默认不在结构里：要上口型的项目显式补进 stages（带真实 shots），并把 `final.clipsDir` 改指向口型合并产物（转义写法见流内备注）。
+- 改了 `flows/` 必须重跑 `bash build.sh`（拷进 out/flows；副本过期引擎会主动告警）。
+- 首次 G3 通过后，把台账里的 `assetStamp` 回填 profile 的 `flow.args.g3.expectedAssetStamp`——此后分镜表/定妆照一变动就会被拦。
+- 换平台/换视频源：复制一份 profile 换门禁 action 与路径即可，引擎不动。
+
+## 自定义工作流（完全放开）
+
+| 形态 | 怎么配 | 说明 |
+| --- | --- | --- |
+| ① 引用标准流（推荐） | profile 只写 `flow.name/version` ＋ `flow.args` 参数微调 | 结构由引擎注入，天然合规 |
+| ② 标准流＋自带 stages | `flow` 声明与 `workflow.stages` 同时给 | 引擎按 R1–R6 lint，与标准流一致才放行 |
+| ③ 完全自定义 | profile 自带 `workflow.stages`，run 时加 `--allow-adhoc` | 不受标准流约束；守门留痕并记入台账限制 |
+
+- 自定义 stage 不用写 Java：`{"action":"exec.run","args":{"cmd":[...],"expectExists":[...]}}`。
+- 守门六规则：R1 缺必经阶段 / R2 非白名单阶段 / R3 action 被改写 / R4 依赖被削弱 / R5 顺序漂移 / R6 未注册 action——任一命中即拒跑（flow-drift）。
+- profile 未声明 flow 也未自带 stages → 拒跑并列出可用标准流（防「什么都没跑却像成功」）。
+- 编排本身也是能力，可被工作流调用：`flow.list / flow.resolve / flow.lint / flow.ready / flow.log`。
+
+## 运行治理层（引擎之上）
+
+三层各管一事：**服务守护**（scaffold.keeper 三件套＋infra.*，守护长跑 GPU 服务）→ **运行治理**（本节，把 run 进程当被管对象：登记/发现/续跑/重启）→ **引擎**（WorkflowEngine，只跑一次 run）。
+
+每个 run 在 runDir 落一份 `run.json`（runId / flow / profileSha / status / pid）：
+
+- 进程被杀 → 状态停在 RUNNING → `prodline run --profile <p.json> --continue` 自动发现并从断点续跑（复用台账，PASS 阶段不重出）；
+- 门禁红灯（FAILED）→ 修完输入后同样 `--continue` 接着跑；
+- `profileSha` 是配置指纹（键序无关）：改了 profile 不自动接旧断点（防新旧输入混跑），确要接手用显式 `--resume <runDir>`；
+- 存在未完成 run 时，默认 run 会打横幅提示——`--fresh` 声明确认全新跑。
+
+无人值守守护（陪跑模式，前台坐进 run 到终态）：
+
+```bash
+prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
+```
+
+**全自动托管（独立于 agent 沙箱，关掉会话照跑）**——宿主是 Windows 计划任务（svchost），
+不在任何 agent 进程树里：
+
+1. 一次性安装（唯一需要人的动作）：双击 `install-watch-task.cmd`——装 `PRODLINE_Watch` 任务（每 10 分钟）并立即触发；卸载用 `uninstall-watch-task.cmd`；
+2. 挂任务/改任务：往 `watch-plan.txt` 追加一行 profile **绝对路径**（agent 可直接写）→ 哨兵 10 分钟内自取，全程无按钮；
+3. 语义：`watch --ensure --plan` 是**短命哨兵**——扫工单，有「未完成 run 且锁空闲」才拉起 `run --continue` 陪跑，处理完即退出；**没任务秒退，绝不空转常驻**；锁是 OS 级文件锁（进程死自动释放），实例在跑绝不叠加；
+4. 红灯（FAILED）哨兵不自动重跑——修输入是人工领域，自动重跑=白烧 GPU；崩溃/断电/被杀 → 10 分钟内自动从断点接上（PASS 阶段不重出）；
+5. 自查托管是否生效：哨兵 java 进程的祖先链必须追到 `svchost.exe (Task Scheduler)`；日志在 `watch-task.log`。
+
+以子进程拉起 `run --continue`，按决策表自动处理：完成→收工；门禁红灯→转人工（重启不解决输入问题）；配置/用法错误→放弃；崩溃/锁占用→间隔后自动重启（有额度上限）。设计参照（GitHub 调研，2026-10-04 查证）：conductor-oss（32.2k★，Apache-2.0，持久化编排：状态在盘上、进程可丢弃）、PowerJob（7.8k★，Apache-2.0，DAG 失败节点重跑）、xxl-job（30.6k★，GPL-3.0，心跳/故障转移思想参考、代码不可采）。
+
+## 能力插件一览（24 插件 / 91 action）
+
+| 插件 | action | 用途 |
+| --- | --- | --- |
+| ledger | （服务） | 台账共享实例：产出方/核验方单一真相源 |
+| exec | exec.run | 通用命令执行，工作流接外部命令的官方出口 |
+| v41 | gen / audio / final | 现有 Python 产线的子进程包装（只包装不改动，跑前探活 ComfyUI） |
+| h3native | generate / generateBatch | ⚡大内存杠杆：H3 原生 ComfyUI 出片（权重全量驻 RAM）——模板变量替换 → 提交 → 轮询收产物（单段/批量） |
+| gates | 19 个 | G0–G4 门禁＋创意包/文风/一致性/交付等门禁族 |
+| edit | validateEdl / assemble / manifest | 剪辑单校验（没用的镜头必须交代）、重编码拼接＋混音、清单 |
+| tomato | wordCount / pollution / chapterHook / dailyQuota / uat / knowledge / tool | 番茄平台小说门禁＋专家知识库＋诊断脚本白名单调用 |
+| scaffold | dirs / keeper | 新项目目录树＋守护三件套（`prodline init` 的实现） |
+| voice | seed / trim / synth / mix / cast / audit / seedGuard / bgm / ttsModels | 音色种子/参考音修剪/逐句合成/整轨混音等配音族（时间轴单一真相源） |
+| subtitle | build / burn | SRT 生成＋烧录（时间轴只认 timeline.json，与音轨同源） |
+| lipsync | plan / shot / batch / merge | 口型重绘（LatentSync）四步 |
+| upscale | run / srCheck / flicker / postprocess | ⚡大内存杠杆（tile 旋钮）：空放大检测/闪烁检测/超分/标准后处理串链 |
+| qc | run / identity / beast / appearance / lipsync | 成片质检门禁（规格/完整性/空槽/身份/口型/文字） |
+| erase | detect / run | 幻觉文字检测与擦除（擦字替代重出整段） |
+| watermark | check / remove | 水印自查与去除（自查在前、去除在后） |
+| refs | build / probe | 参考图/参考音链路（一致性的源头） |
+| drama | gpuMem / motionScan / faceless / textShield / styleState / parallax | 漫剧/动画形态适配（显存守卫、运动量、无脸豁免、文字保护等） |
+| bootstrap | probe / plan / verify / collect | 外部依赖的声明式装机与验收（换机可复装） |
+| infra | status / ensure / dryRun | 长跑 GPU 生产进程的体检与自愈 |
+| queue | run / whenIdle | 串行队列守护：出片 → 后处理 → 质检 → 不合格换种子重出 |
+| flowrun | flowrun.run | 按项目侧工作流清单把既有能力命令串成端到端链路 |
+| deliver | pack / aiLabel | 交付打包＋AI 生成内容标识（合规硬要求） |
+| flow | list / resolve / lint / ready / log | 标准编排的发现/校验/绑定检查（可作工作流阶段） |
+| archive | copy | 产物归档 |
+
+## 门禁速查
+
+| 门禁 | action | 拦什么 | 时机 |
+| --- | --- | --- | --- |
+| 前置 | gates.requires | 创意内容包存在性（缺哪项列哪项） | 工作流第一段 |
+| G0 | gates.storyboard | 锚点/visualBasis/角色卡·场景库缺图 | gen 之前（不烧卡先拦） |
+| G1 | gates.shotDurations | 逐镜实测时长落台账（缺镜文件 FAIL） | gen 后 |
+| G4 | gates.referenceGraph | 引用合法性（重复 id/悬空角色/越镜/未声明场景） | gen 后 |
+| G2 | gates.audioSegments | 音段数量/新旧/未打标残留 | audio 后 |
+| G3 | gates.final | 音画差/分辨率/字幕/素材版本戳/whisper | 交付前 |
+| 小说 | tomato.* | 字数/污染/钩子/日额度/UAT 复检 | 写作链 |
+
+G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路：gen 吃的分镜必须和验收时一致。
+
+## 扩展规则（加新能力怎么走）
+
+1. **新能力 = 新插件**：一个能力一个 `Capability` 类，注册进 `Main.capabilities()`（唯一清单），`prodline list` 必须可见。
+2. **要固化编排 → 加标准流**：`flows/<name>.v<n>.json`（`_schema: prodline-java/flow-template/v1`），改结构走仓库改动＋自检。
+3. **禁止在本协议仓库下写临时脚本**：项目特定逻辑放项目侧（profile 数据 / exec.run / 项目侧工作流清单）；通用逻辑做成插件进协议，其他项目直接复用。
+4. **协议内不写死具体项目**：协议面（src/ ＋ profiles/ ＋ flows/ ＋ 根目录 *.md）零盘符、零具体项目名——自检 T20 机判。
+5. **改完必跑 `bash build.sh`**：编译＋资产拷贝＋自检，全绿才算完成。
+
+## ⚡ 大内存杠杆（64G 内存怎么用满）
+
+| 杠杆 | 在哪 | 用法 |
+| --- | --- | --- |
+| H3 模型全量驻留内存 | **h3native** | ComfyUI 启动参数带 `--disable-mmap`（权重不走 mmap 惰性加载，**全量进 RAM**）＋`--lowvram`（显存小时按层进显存）。64G 内存下模型常驻、多次生成免重复加载；ComfyUI 自带的模型缓存保持默认开，**勿加** `--cache-none` |
+| 超分 tile 旋钮（内存峰值换速度） | **upscale.postprocess**（trailer 流） | tile 越大内存峰值越高、越快。项目侧 `flow.args` 覆盖，不动标准流默认值：`"flow": { "name": "trailer", "args": { "postprocess": { "tile": "768" } } }`；出厂默认 384（保守值），64G 内存建议 512–768 |
+| 多服务同时常驻 | **queue / infra** | 64G 内存足够 ComfyUI＋配音＋口型等服务同时常驻（免交叉重载）：`infra.status` 体检、`queue.run` 串行排产让 GPU 不留空档 |
 
 ## 已知边界
 
-- `requireTag=true`（音段命名必须带 runTag）在现有 v41 命名下会 FAIL——先保持 false，  
-  等按 58 号文档 §5 升级产物命名后打开；
-- whisper 比对需要先离线生成转写 txt（ComfyUI-Whisper 节点或 CLI），产线不代跑；
-- 字幕烧录/1080×1920 升格仍由现有 v41 后续步骤承担，G3 只做核验。
+- `gates.audioSegments` 的 `requireTag=true` 在现有 v41 命名下会 FAIL——先保持 false，产物命名升级后再打开。
+- whisper 台词比对需先离线生成转写 txt，产线不代跑。
+- 字幕能力已内置，且在 `drama-episode-voice/v1` 里是必经阶段（拼完 → SRT → 烧录 → G3）。
+
+## 历史与特性日志
+
+- 新特性/修复日志：`CHANGELOG.md`
+- 旧协议（Python）→ 本协议能力搬迁对照：`能力搬迁对照.md`

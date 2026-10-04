@@ -1,47 +1,47 @@
 {
-  "_note": "H3 原生 ComfyUI 线（63 号报告 P1，2026-10-03 首轮基准已验证：992s/124f@1344x768）。占位 profile：路径使用 <安装根>/<项目根> 占位符，使用时替换为真实路径。",
+  "_note": "H3 原生 ComfyUI 线（63 号报告 P1，2026-10-03 首轮基准已验证：992s/124f@1344x768）。占位 profile：路径用 <安装根>/<项目根> 占位，使用时替换为真实路径。2026-10-04 迁到 flow 声明形式：本文件不再自带 workflow.stages（旧写法会撞 [GUARD] REJECT reason=no-flow-declared），编排由 drama-episode-voice/v1 注入；gen 走它的 h3native.generateBatch，参考图由 flow.args.gen 的 charRefMap/sceneRefMap 驱动。要跑不含口型/字幕的最小 H3 单镜演练，请用 --allow-adhoc + 自带 stages。",
   "paths": {
-    "<项目根>": "<安装根>/<项目根>",
-    "templatePath": "<项目根>/产线/_project_data/h3native_template.json",
-    "refImage": "<项目根>/角色卡/<角色>/参考图/01-正面特写.png"
+    "shotsDir": "<安装根>/ComfyUI/output/v41drama_sr",
+    "storyboard": "<安装根>/<项目根>/分镜/storyboard-ep1.json",
+    "charCardDir": "<安装根>/<项目根>/角色卡",
+    "sceneLibDir": "<安装根>/<项目根>/场景库",
+    "dialogue": "<安装根>/<项目根>/产线/_project_data/台词表-ep1.json",
+    "voiceMap": "<安装根>/<项目根>/产线/_project_data/音色表.json",
+    "shotPrefix": "sr",
+    "shotSuffix": ".mp4",
+    "edl": "<安装根>/<项目根>/产线/_project_data/剪辑单-ep1.json",
+    "gsvUrl": "http://127.0.0.1:9880",
+    "voiceOutDir": "<安装根>/<项目根>/配音/EP1/_lines",
+    "ffmpeg": "<安装根>/ffmpeg.exe",
+    "timeline": "<安装根>/<项目根>/配音/EP1/timeline.json",
+    "mixedAudio": "<安装根>/<项目根>/配音/EP1/_mix.wav",
+    "expectedFinal": "<安装根>/<项目根>/成片/EP1/_final.mp4",
+    "srt": "<安装根>/<项目根>/成片/EP1/_sub.srt",
+    "subtitledFinal": "<安装根>/<项目根>/成片/EP1/_final_subbed.mp4",
+    "expectResolution": "720x1248",
+    "charRefsDir": "<安装根>/<项目根>/角色图库/doubao",
+    "finalOutDir": "<安装根>/<项目根>/成片/EP1",
+    "archiveVideoName": "EP1_成片.mp4",
+    "audioOutDir": "<安装根>/<项目根>/配音/EP1",
+    "archiveAudioName": "EP1_混音.wav"
   },
-  "workflow": {
-    "stages": [
-      {
-        "id": "creative",
-        "action": "gates.requires",
-        "args": {
-          "requires": [
-            "@paths.templatePath",
-            "@paths.refImage"
-          ]
+  "flow": {
+    "name": "drama-episode-voice",
+    "version": "v1",
+    "args": {
+      "gen": {
+        "charRefMap": {
+          "<角色键>": "<安装根>/<项目根>/角色卡/<角色>/参考图/01-正面特写.png"
         },
-        "_note": "创意内容包检查：H3 原生 API 模板 + 参考图必须就位（fail-closed）",
-        "waits": []
-      },
-      {
-        "id": "gen_h3native",
-        "action": "h3native.generate",
-        "args": {
-          "comfyUrl": "http://127.0.0.1:8188",
-          "templatePath": "@paths.templatePath",
-          "timeoutSec": 3600,
-          "pollSec": 20,
-          "vars": {
-            "PROMPT": "<本项目分镜 prompt（含画风前缀与角色卡整段复述）>",
-            "SEED": 20261003,
-            "REF_IMAGE": "<workspace 内参考图路径>",
-            "WIDTH": 1344,
-            "HEIGHT": 768,
-            "LENGTH": 124,
-            "PREFIX": "h3native/<镜号>"
-          }
-        },
-        "_note": "模板占位符 $PROMPT/$SEED/$REF_IMAGE/$WIDTH/$HEIGHT/$LENGTH/$PREFIX 由 vars 替换；ComfyUI 启动必须带 --lowvram --disable-mmap；SageAttention 在 12GB lowvram 下反慢，勿开",
-        "waits": [
-          "stage.creative.done"
-        ]
+        "sceneRefMap": {
+          "<场景键>": "<安装根>/<项目根>/场景库/<场景>/01.png"
+        }
       }
-    ]
+    }
+  },
+  "video": {
+    "fps": 16,
+    "expectResolution": "1344x768",
+    "toleranceSec": 0.5
   }
 }

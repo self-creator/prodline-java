@@ -1,6 +1,5 @@
 {
- "_note": "占位 profile：<安装根>/<项目根>/... 使用时替换为真实路径（doctor 会检）",
-  "_note": "通用示例 profile（占位路径）。真实项目 profile 放项目侧 产线/_project_data/，不进能力仓库。",
+  "_note": "通用示例 profile（占位路径）。真实项目 profile 放项目侧 产线/_project_data/，不进能力仓库。使用时把 <安装根>/<项目根> 替换为真实路径（doctor 会逐项检）。",
   "project": "example",
   "runTag": "demo_",
   "runsDir": "<安装根>/prodline/runs",
@@ -20,165 +19,33 @@
     "charCardDir": "<安装根>/project/角色卡",
     "sceneLibDir": "<安装根>/project/场景库",
     "finalOutDir": "<安装根>/project/成片/EP1",
-    "audioOutDir": "<安装根>/project/配音/EP1"
+    "audioOutDir": "<安装根>/project/配音/EP1",
+    "shotPrefix": "sr",
+    "shotSuffix": ".mp4",
+    "edl": "<安装根>/project/产线/_project_data/剪辑单-ep1.json",
+    "runTag": "demo_",
+    "expectResolution": "720x1248",
+    "archiveVideoName": "EP1_v2.mp4",
+    "archiveAudioName": "EP1_混音.wav"
+  },
+  "flow": {
+    "name": "drama-episode",
+    "version": "v1",
+    "_note": "编排结构由系统侧 flows/drama-episode.v1.json 供给：本 profile 不再自带 workflow.stages（旧写法会撞 [GUARD] REJECT reason=no-flow-declared），这里只放参数级微调。",
+    "args": {
+      "g1": {
+        "shotsPrefix": "sr",
+        "shotsSuffix": ".mp4"
+      },
+      "g3": {
+        "expectResolution": "720x1248",
+        "toleranceSec": 0.5
+      }
+    }
   },
   "video": {
     "fps": 16,
     "expectResolution": "720x1248",
     "toleranceSec": 0.5
-  },
-  "workflow": {
-    "stages": [
-      {
-        "id": "creative",
-        "action": "gates.requires",
-        "args": {
-          "requires": [
-            "@paths.storyboard",
-            "@paths.charCardDir",
-            "@paths.sceneLibDir"
-          ]
-        },
-        "_note": "创意内容包存在性检查(取优自 prodline-capability flow-run check 契约): 纯 exists 的最便宜检查放最前(风险前移)——缺任何一项列出缺失清单并拒跑后续",
-        "waits": []
-      },
-      {
-        "id": "g0",
-        "action": "gates.storyboard",
-        "args": {
-          "storyboard": "@paths.storyboard",
-          "charsDir": "@paths.charCardDir",
-          "scenesDir": "@paths.sceneLibDir",
-          "requireVisualBasis": true
-        },
-        "_note": "G0 分镜前置门禁(59号§5-②风险前移): 锚点齐备/visual与frames/visualBasis/角色卡场景图实存——不进 gen 就拦",
-        "waits": [
-          "stage.creative.done"
-        ]
-      },
-      {
-        "id": "gen",
-        "action": "v41.gen",
-        "args": {
-          "start": 1
-        },
-        "waits": [
-          "stage.g0.done"
-        ]
-      },
-      {
-        "id": "g1",
-        "action": "gates.shotDurations",
-        "args": {
-          "shotsDir": "@paths.shotsDir",
-          "shotsPrefix": "sr",
-          "shotsSuffix": ".mp4",
-          "storyboard": "@paths.storyboard",
-          "fps": 16
-        },
-        "waits": [
-          "stage.gen.done"
-        ]
-      },
-      {
-        "id": "g4",
-        "action": "gates.referenceGraph",
-        "args": {
-          "storyboard": "@paths.storyboard",
-          "edl": "<项目根>/产线/_project_data/剪辑单-ep1.json"
-        },
-        "waits": [
-          "stage.g1.done"
-        ]
-      },
-      {
-        "id": "audio",
-        "action": "v41.audio",
-        "waits": [
-          "gate.g1.recorded"
-        ]
-      },
-      {
-        "id": "g2",
-        "action": "gates.audioSegments",
-        "args": {
-          "audioDir": "@paths.audioDir",
-          "segments": [
-            {
-              "prefix": "nar",
-              "suffix": ".mp3"
-            },
-            {
-              "prefix": "dlg",
-              "suffix": ".mp3"
-            }
-          ],
-          "expectedCount": 12,
-          "freshMinutes": 720,
-          "requireTag": false,
-          "runTag": "demo_"
-        },
-        "waits": [
-          "stage.audio.done"
-        ]
-      },
-      {
-        "id": "final",
-        "action": "edit.assemble",
-        "args": {
-          "edl": "<安装根>/project/产线/_project_data/剪辑单-ep1.json",
-          "clipsDir": "@paths.shotsDir",
-          "clipPrefix": "sr",
-          "clipSuffix": ".mp4",
-          "audio": "@paths.mixedAudio",
-          "ffmpeg": "@paths.ffmpeg",
-          "out": "@paths.expectedFinal"
-        },
-        "waits": [
-          "stage.g2.done"
-        ]
-      },
-      {
-        "id": "g3",
-        "action": "gates.final",
-        "args": {
-          "video": "@paths.expectedFinal",
-          "audio": "@paths.mixedAudio",
-          "ffmpeg": "@paths.ffmpeg",
-          "toleranceSec": 0.5,
-          "expectResolution": "720x1248",
-          "storyboard": "@paths.storyboard",
-          "charRefsDir": "@paths.charRefsDir",
-          "requireWhisper": false
-        },
-        "waits": [
-          "stage.final.done"
-        ]
-      },
-      {
-        "id": "archive",
-        "action": "archive.copy",
-        "args": {
-          "from": "@paths.expectedFinal",
-          "toDir": "@paths.finalOutDir",
-          "name": "EP1_v2.mp4"
-        },
-        "waits": [
-          "stage.g3.done"
-        ]
-      },
-      {
-        "id": "archive_audio",
-        "action": "archive.copy",
-        "args": {
-          "from": "@paths.mixedAudio",
-          "toDir": "@paths.audioOutDir",
-          "name": "EP1_混音.wav"
-        },
-        "waits": [
-          "stage.archive.done"
-        ]
-      }
-    ]
   }
 }

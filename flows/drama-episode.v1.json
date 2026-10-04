@@ -88,8 +88,9 @@
      "id": "audio",
      "action": "v41.audio",
      "args": {},
+     "_note": "2026-10-04 修死链：原先等自定义事件 gate.g1.recorded，而全仓没有任何 stage 声明过 emits（实测 4 条流 emits=0）⇒ 该事件永远没人发，audio 永不唤醒 → 挂到 await 超时；而超时不抛异常、不改 outcome（WorkflowEngine.await 只打印「卡在哪」），最终成片缺混音却全程不见红灯。引擎会自动为每个通过/降级的 stage 发 stage.<id>.done，故改等它。",
      "waits": [
-       "gate.g1.recorded"
+       "stage.g1.done"
      ]
    },
    {
@@ -107,10 +108,11 @@
            "suffix": ".mp3"
          }
        ],
-       "expectedCount": 12,
+       "expectedCount": 0,
        "freshMinutes": 720,
        "requireTag": false,
-       "runTag": "@paths.runTag"
+       "runTag": "@paths.runTag",
+       "_note": "2026-10-04 统一口径：expectedCount 归 0（=只查存在与新鲜度），与 drama-episode-voice.v1 同一门禁写法一致。集镜数属项目数据，曾写死 12（某集镜数）⇒ 换集必假红或掩盖缺段；项目要精确对账请用 flow.args.g2.expectedCount 覆盖。"
      },
      "waits": [
        "stage.audio.done"

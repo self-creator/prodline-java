@@ -37,6 +37,15 @@ import java.util.Map;
 /** 配置外置原则：本插件不含任何角色名/口音/方言——音色全由项目侧 voiceMap（音色表）驱动。 */
 public final class VoicePlugin implements Capability {
 
+    /**
+     * 整轨混音的默认"尾巴"秒数（voice.mix 在没给 tailSec、timeline 里也没有 tailSec 时用它）。
+     *
+     * <p>★ 2026-10-04：这个值原先只硬编码在 {@link #mix} 的缺省参数里，而 subtitle.build 的
+     * <b>回退分支</b>用的是 0.0 ⇒ 对齐守卫恒差 ≈0.6s，requireAlign=true（默认容差 0.5）时
+     * <b>必然误判 FAIL</b>：判据本身错了，跟片子对不对没关系。两家必须同源，故提成常量。
+     */
+    public static final double DEFAULT_TAIL_SEC = 0.6;
+
     @Override public String name() { return "voice"; }
 
     @Override public List<String> requires() { return List.of("exec"); }
@@ -116,11 +125,15 @@ public final class VoicePlugin implements Capability {
         if (projectRoot != null && !projectRoot.isEmpty()) {
             env.put("PRODLINE_PROJECT", projectRoot); // 路径真相源（proj.py）：环境变量优先级最高
         }
+        // ★ 2026-10-04：中文 Windows 下脚本 print 非 GBK 字符会 UnicodeEncodeError（输出乱码/脚本自己挂）
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
         Proc.Out o = Proc.run(cmd, cwd, env, timeoutSec);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stderrTail", o.tail(12));
+        d.put("stderrTail", o.errTail(12));
+        d.put("stdoutTail", o.outTail(15));
         if (o.code() != 0) {
             d.put("why", what + " 退出码 " + o.code());
             return Capability.ActionResult.fail(d);
@@ -143,7 +156,7 @@ public final class VoicePlugin implements Capability {
         String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
         String mode = Json.strOr(args, "mode", "measured");
         double gapSec = num(args.get("gapSec"), 0.35);
-        double tailSec = num(args.get("tailSec"), 0.6);
+        double tailSec = num(args.get("tailSec"), DEFAULT_TAIL_SEC);
         int steps = (int) Json.longOr(args, "sampleSteps", 48);
         long seed = Json.longOr(args, "seed", 20261004L);
         String prefix = Json.strOr(args, "namePrefix", "line_");
@@ -321,16 +334,18 @@ public final class VoicePlugin implements Capability {
             startsMs.add(Math.round(num(m.get("start"), 0.0) * 1000.0));
             maxEnd = Math.max(maxEnd, num(m.get("end"), 0.0));
         }
-        double total = maxEnd + num(args.get("tailSec"), num(tl.get("tailSec"), 0.6));
+        double total = maxEnd + num(args.get("tailSec"), num(tl.get("tailSec"), DEFAULT_TAIL_SEC));
         List<String> cmd = mixCommand(ffmpeg, files, startsMs, total, out,
                 (int) Json.longOr(args, "sampleRate", 32000));
 
-        Files.createDirectories(out.getParent());
+        // ★ 2026-10-04：out 传裸文件名时 getParent() 返回 null ⇒ 旧写法 NPE（SubtitlePlugin 同款写法有 try/catch）
+        Path outParent = out.getParent();
+        if (outParent != null) Files.createDirectories(outParent);
         Proc.Out o = Proc.run(cmd, null, null, 1800);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stderrTail", o.tail(12));
+        d.put("stderrTail", o.errTail(12));
         if (o.code() != 0 || !Files.exists(out)) {
             d.put("why", "混音失败 exit=" + o.code());
             return Capability.ActionResult.fail(d);
@@ -427,9 +442,13 @@ public final class VoicePlugin implements Capability {
     }
 
     public static double num(Object o, double dflt) {
-        if (o instanceof Number n) return n.doubleValue();
-        if (o instanceof String s) { try { return Double.parseDouble(s.trim()); } catch (Exception e) { return dflt; } }
-        return dflt;
+        double v;
+        if (o instanceof Number n) v = n.doubleValue();
+        else if (o instanceof String s) { try { v = Double.parseDouble(s.trim()); } catch (Exception e) { return dflt; } }
+        else return dflt;
+        // ★ 2026-10-04：字符串 "NaN"/"Infinity" **能解析成功**，旧写法会把真 NaN 交出去 ——
+        //   NaN 参与的比较恒为 false（门禁静默失效），写进 JSON 还会变成非法字面量 NaN。
+        return Double.isFinite(v) ? v : dflt;
     }
     static double r2(double v) { return Math.round(v * 100.0) / 100.0; }
     static double r3(double v) { return Math.round(v * 1000.0) / 1000.0; }

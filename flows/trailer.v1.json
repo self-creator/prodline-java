@@ -78,9 +78,8 @@
          "@paths.python",
          "@paths.capabilityEntry",
          "run",
-         "upscale",
-         "--",
          "sr-check",
+         "--",
          "--raw",
          "@paths.sampleRaw",
          "--delivered",
@@ -113,7 +112,7 @@
        "ffmpeg": "@paths.ffmpeg",
        "out": "@paths.expectedFinal"
      },
-     "_note": "按剪辑单装配（系统原生能力）：先校验 EDL 引用的段齐备再重编码拼接＋混音；字幕烧录能力尚未内置，属已知待补项",
+     "_note": "按剪辑单装配（系统原生能力）：先校验 EDL 引用的段齐备再重编码拼接＋混音",
      "waits": [
        "stage.srcheck.done"
      ]
@@ -126,7 +125,7 @@
          "@paths.vsrPython",
          "@paths.capabilityEntry",
          "run",
-         "erase-text",
+         "erase",
          "--",
          "--video",
          "@paths.expectedFinal",

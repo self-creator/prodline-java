@@ -27,8 +27,24 @@ public final class CapabilityContext {
         this.runDir = runDir;
     }
 
-    /** 向内核注册一个服务（重复注册同名服务 = 直接报错，静默覆盖 = 行为依赖装载顺序，禁止）。 */
+    /**
+     * 向内核注册一个服务。重复注册同名服务 = 直接报错（静默覆盖 = 行为依赖装载顺序，禁止）。
+     *
+     * <p>⚠ 这条契约过去只写在注释里，而**它是假的**（清单第 10 条）：cordis4j 的
+     * <code>provide(T)</code> 取 <code>service.getClass()</code> 作 ServiceKey 直接写入，
+     * 重复时后写覆盖（javap 实证；<code>get(Class)</code> 返回第二个实例），没有任何报错。
+     * 契约必须落在**能执行的地方**：先在同一个 key（<code>service.getClass()</code>，
+     * 与 provide 的取 key 方式完全一致）上 find，命中即抛，不给覆盖的机会。
+     */
     public <T> T provide(T service) {
+        if (service == null) throw new IllegalArgumentException("provide(null)：服务实例不能为空");
+        // find(Class) 内部就是 ServiceKey.of(service.getClass())，与 provide(T) 的键一致 ——
+        // 换用别的键（如按接口）会漏判，那又变成"看起来查了"。
+        java.util.Optional<?> existed = cordis.find(service.getClass());
+        if (existed.isPresent()) {
+            throw new IllegalStateException("重复注册服务: " + service.getClass().getName()
+                    + "（cordis4j 会静默后写覆盖 ⇒ 行为依赖装载顺序，禁止）");
+        }
         cordis.provide(service);
         return service;
     }

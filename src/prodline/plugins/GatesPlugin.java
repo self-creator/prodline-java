@@ -18,9 +18,12 @@ import java.util.stream.Stream;
 
 /**
  * 三道门禁（58 号文档 §4）：
- *  G1 gates.shotDurations —— 逐镜实测时长落台账（不拦，供 G3/音轨对齐用；缺文件才 FAIL）
+ *  G1 gates.shotDurations —— 逐镜实测时长落台账（供 G3/音轨对齐用；
+ *                           无 storyboard / 一个镜头都没量到才 FAIL——空集合不得报 PASS）
  *  G2 gates.audioSegments —— 音段核验（数量/新旧/命名，拦）
  *  G3 gates.final        —— 成片硬门禁（时长差/分辨率/字幕/素材版本戳/whisper，任一失败不出片）
+ *                           其中字幕只做**结构**判据（存在/非空/条数/末条不超音轨），
+ *                           逐句时间对齐属 subtitle 阶段，此处不假装已检（未配置则记 UNVERIFIED）。
  * 判据参数随插件走（"怎么做"），内容（路径/阈值覆盖）走项目 profile（"做什么"）。
  */
 public final class GatesPlugin implements Capability {
@@ -70,35 +73,45 @@ public final class GatesPlugin implements Capability {
         };
     }
 
-    /** 按名取命令行（自检用）。 */
+    /**
+     * 按名取命令行（自检用）。
+     * 一概经 {@link #cliSpec}：本插件的 kind {@code D}（必填目录）只在 {@link #gate} 里校验，
+     * 转到命令行拼装时必须映射成 ScriptBridge 认识的 kind——否则 {@code gateCommandByName} 会抛
+     * "未知参数 kind: D"（自检与实跑走的是同一条路径，这里也必须一致）。
+     */
     public static List<String> gateCommandByName(String gate, Map<String, Object> args) {
         return switch (gate) {
-            case "aiFlavor" -> ScriptBridge.cmd(args, "gate_ai_flavor.py", SPEC_AI_FLAVOR);
-            case "delivery" -> ScriptBridge.cmd(args, "gate_delivery.py", SPEC_DELIVERY);
-            case "editing" -> ScriptBridge.cmd(args, "gate_editing.py", SPEC_EDITING);
-            case "film" -> ScriptBridge.cmd(args, "gate_film.py", SPEC_FILM);
-            case "originality" -> ScriptBridge.cmd(args, "gate_originality.py", SPEC_ORIGINALITY);
-            case "prompt" -> ScriptBridge.cmd(args, "gate_prompt.py", SPEC_PROMPT);
-            case "refset" -> ScriptBridge.cmd(args, "gate_refset.py", SPEC_REFSET);
-            case "scene" -> ScriptBridge.cmd(args, "gate_scene.py", SPEC_SCENE);
-            case "seam" -> ScriptBridge.cmd(args, "gate_seam.py", SPEC_SEAM);
-            case "style" -> ScriptBridge.cmd(args, "gate_style.py", SPEC_STYLE);
-            case "text" -> ScriptBridge.cmd(args, "gate_text.py", SPEC_TEXT);
-            case "styleSheet" -> ScriptBridge.cmd(args, "_style_sheet.py", SPEC_STYLE_SHEET);
+            case "aiFlavor" -> ScriptBridge.cmd(args, "gate_ai_flavor.py", cliSpec(SPEC_AI_FLAVOR));
+            case "delivery" -> ScriptBridge.cmd(args, "gate_delivery.py", cliSpec(SPEC_DELIVERY));
+            case "editing" -> ScriptBridge.cmd(args, "gate_editing.py", cliSpec(SPEC_EDITING));
+            case "film" -> ScriptBridge.cmd(args, "gate_film.py", cliSpec(SPEC_FILM));
+            case "originality" -> ScriptBridge.cmd(args, "gate_originality.py", cliSpec(SPEC_ORIGINALITY));
+            case "prompt" -> ScriptBridge.cmd(args, "gate_prompt.py", cliSpec(SPEC_PROMPT));
+            case "refset" -> ScriptBridge.cmd(args, "gate_refset.py", cliSpec(SPEC_REFSET));
+            case "scene" -> ScriptBridge.cmd(args, "gate_scene.py", cliSpec(SPEC_SCENE));
+            case "seam" -> ScriptBridge.cmd(args, "gate_seam.py", cliSpec(SPEC_SEAM));
+            case "style" -> ScriptBridge.cmd(args, "gate_style.py", cliSpec(SPEC_STYLE));
+            case "text" -> ScriptBridge.cmd(args, "gate_text.py", cliSpec(SPEC_TEXT));
+            case "styleSheet" -> ScriptBridge.cmd(args, "_style_sheet.py", cliSpec(SPEC_STYLE_SHEET));
             default -> List.of();
         };
     }
 
     // ── 七阶段门禁（规则型，判据在脚本侧）────────────────────────────────────
     // 统一入口：缺必填入参即 FAIL（不带着空值跑出个假 PASS），非零退出即 FAIL。
+    // 取值一律走 ScriptBridge.str（宽松 String.valueOf）——JSON 里集号常写成数字
+    //（ScriptBridge.java 注释原文："集号写成 2 而非 \"2\""，"ep": 2 会被严格取值判成
+    //  "缺少必填参数"，那是幽灵 FAIL）。
     private static Capability.ActionResult gate(Map<String, Object> args, String script,
                                                 String[][] spec, String why) {
         Map<String, Object> d = new LinkedHashMap<>();
         for (String[] row : spec) {
-            boolean reqFile = "R".equals(row[2]);       // R = 必填且必须是已存在的文件
-            boolean reqVal = "r".equals(row[2]);        // r = 必填字符串（未必是文件）
-            if (!reqFile && !reqVal) continue;
-            String v = Json.strOr(args, row[0], null);
+            String kind = row[2];
+            boolean reqFile = "R".equals(kind);         // R = 必填且必须是已存在的文件
+            boolean reqDir = "D".equals(kind);          // D = 必填且必须是已存在的目录
+            boolean reqVal = "r".equals(kind);          // r = 必填字符串（未必是文件）
+            if (!reqFile && !reqVal && !reqDir) continue;
+            String v = ScriptBridge.str(args, row[0], null);
             if (v == null || v.isEmpty()) {
                 d.put("why", script + " 缺少必填参数 " + row[0]);
                 return Capability.ActionResult.fail(d);
@@ -107,13 +120,32 @@ public final class GatesPlugin implements Capability {
                 d.put("why", script + " 的 " + row[0] + " 不存在：" + v);
                 return Capability.ActionResult.fail(d);
             }
+            if (reqDir && !Files.isDirectory(Path.of(v))) {
+                d.put("why", script + " 的 " + row[0] + " 不是已存在的目录：" + v);
+                return Capability.ActionResult.fail(d);
+            }
         }
-        return ScriptBridge.run(args, script, spec, 1800, why);
+        return ScriptBridge.run(args, script, cliSpec(spec), 1800, why);
+    }
+
+    /**
+     * 本插件自定义 kind → ScriptBridge 认识的 kind。
+     * {@code D} 的取值/透传语义与 {@code r} 完全一致（脚本侧只拿到值），差别只在**入参校验**；
+     * 校验放在本插件里，就不必去改 ScriptBridge 的 switch（那里加 kind 才是跨写域改动）。
+     */
+    private static String[][] cliSpec(String[][] spec) {
+        String[][] out = new String[spec.length][];
+        for (int i = 0; i < spec.length; i++) {
+            String[] row = spec[i].clone();
+            if ("D".equals(row[2])) row[2] = "r";
+            out[i] = row;
+        }
+        return out;
     }
 
     /** 构造门禁命令行（自检用：验证参数原样透传；命令拼装不得有隐式改写）。 */
     public static List<String> gateCommand(Map<String, Object> args, String script, String[][] spec) {
-        return ScriptBridge.cmd(args, script, spec);
+        return ScriptBridge.cmd(args, script, cliSpec(spec));
     }
 
     // kind "R" = 必填字符串（有值才传，且上面已校验存在）
@@ -121,8 +153,11 @@ public final class GatesPlugin implements Capability {
             {"script", "--script", "R"}, {"boards", "--boards", "s"}, {"dialogue", "--dialogue", "s"},
             {"ep", "--ep", "I", "1"}, {"outdir", "--outdir", "s"}, {"strict", "--strict", "b"},
     };
+    // pack 是**交付包目录**（脚本侧 gate_delivery.py 写明 "--pack 交付包目录" 且用 is_dir() 判定）——
+    // 旧规格写成 "R"（必须是已存在的普通文件）→ 按文档用法该门禁**永远假红**；
+    // 假红会把门禁训练成"没人看/被绕过"，与假绿同害。
     static final String[][] SPEC_DELIVERY = {
-            {"pack", "--pack", "R"}, {"ep", "--ep", "r"}, {"filmGate", "--film-gate", "s"}, {"json", "--json", "b"},
+            {"pack", "--pack", "D"}, {"ep", "--ep", "r"}, {"filmGate", "--film-gate", "s"}, {"json", "--json", "b"},
     };
     static final String[][] SPEC_EDITING = {
             {"script", "--script", "R"}, {"boards", "--boards", "s"}, {"ep", "--ep", "I", "1"},
@@ -179,8 +214,16 @@ public final class GatesPlugin implements Capability {
     // FAIL：角色用名未在小说出现 / 锚点在小说无分镜（漏出镜）/ 锚点在分镜无小说（凭空发明）/ 文件缺失。
     // WARN：narration 逐字命中率不足（写进 PASS 数据，不拦——分镜台词允许改写）。
     public static Capability.ActionResult novelConsistency(Map<String, Object> args) {
-        String textDir = Json.str(args, "textDir");
-        String sbPath = Json.str(args, "storyboard");
+        String textDir = Json.strOr(args, "textDir", null);
+        String sbPath = Json.strOr(args, "storyboard", null);
+        if (textDir == null || textDir.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 textDir"));
+        if (sbPath == null || sbPath.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 storyboard"));
+        // 阈值解析先做：非法阈值不得静默取默认（那等于把判据换成另一个阈值，还查不出来）
+        double minR = narrationMinRatio(args);
+        if (Double.isNaN(minR)) {
+            return Capability.ActionResult.fail(Map.of("why",
+                    "narrationMinRatio 配置非法: " + args.get("narrationMinRatio") + "（需为 0~1 之间的数；不得静默取默认 0.5）"));
+        }
         Path td = Path.of(textDir);
         if (!Files.isDirectory(td)) return Capability.ActionResult.fail(Map.of("why", "textDir 不存在: " + textDir));
         List<String> novelFiles = new ArrayList<>();
@@ -217,20 +260,35 @@ public final class GatesPlugin implements Capability {
             List<String> bad = new ArrayList<>();
             List<String> warns = new ArrayList<>();
             // ① 角色用名必须在小说出现
+            //    只在**提供了映射**时才敢判：charNames 缺键时拿 charKey 当小说用名去比对，
+            //    只要角色键与小说人名写法不同就报"未在小说文本出现"——那是幽灵 FAIL。
             int charsChecked = 0;
+            int charsUnmapped = 0;
             Map<String, Object> names = args.get("charNames") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
             if (sj.get("chars") instanceof Map<?, ?> cm) {
                 for (Object ok : cm.keySet()) {
                     String key = String.valueOf(ok);
-                    String nm = names.containsKey(key) ? String.valueOf(names.get(key)) : key;
+                    if (!names.containsKey(key)) {
+                        charsUnmapped++;
+                        warns.add("分镜角色「" + key + "」未提供小说用名映射（charNames 缺该键）——本条未核对，需人工确认");
+                        continue;
+                    }
+                    String nm = String.valueOf(names.get(key));
                     charsChecked++;
                     if (!nt.contains(nm)) bad.add("分镜角色「" + key + "」（小说用名 " + nm + "）未在小说文本出现");
                 }
             }
-            // ② 锚点双向核对
+            // ② 锚点双向核对（空 anchors 整块判据会消失 → FAIL：不许 0/0 报"通过"）
             int anchorsOk = 0;
             List<String> anchors = new ArrayList<>();
             for (Object o : Json.arrOr(args, "anchors")) anchors.add(String.valueOf(o));
+            if (anchors.isEmpty()) {
+                Map<String, Object> d = new LinkedHashMap<>();
+                d.put("anchorsCheck", "UNVERIFIED（未配置 anchors：双向核对一条都没做）");
+                d.put("why", "anchors 未配置——锚点双向核对是本门禁的核心判据之一，"
+                        + "\"没配置\"不得与\"核对通过\"同形（0/0 不是通过）");
+                return Capability.ActionResult.fail(d);
+            }
             for (String a : anchors) {
                 boolean inNovel = nt.contains(a);
                 boolean inSb = sbt.contains(a);
@@ -253,40 +311,66 @@ public final class GatesPlugin implements Capability {
                     else misses.add(clipN(s));
                 }
             }
-            double ratio = total == 0 ? 1.0 : (double) hit / total;
+            // total==0（没有一句 ≥8 字的 narration）时旧实现 ratio=1.0 → 恒真通过。
+            // 一句都没比过就不许报"命中率达标"：记 UNVERIFIED；只有显式 requireNarrationMatch 才升级为 FAIL。
             boolean requireMatch = Json.boolOr(args, "requireNarrationMatch", false);
-            double minR = narrationMinRatio(args);
-            if (total > 0 && ratio < minR) {
-                String msg = "narration 逐字命中率 " + String.format(java.util.Locale.ROOT, "%.0f%%", ratio * 100)
-                        + " < " + String.format(java.util.Locale.ROOT, "%.0f%%", minR * 100) + "，未命中例: " + String.join(" / ", misses);
-                if (requireMatch) bad.add(msg); else warns.add(msg);
+            String narrationCheck;
+            double ratio = -1;
+            if (total == 0) {
+                narrationCheck = "UNVERIFIED（没有 ≥8 字的 narration 可比对，命中率未计算）";
+                if (requireMatch) {
+                    Map<String, Object> d = new LinkedHashMap<>();
+                    d.put("narrationCheck", narrationCheck);
+                    d.put("why", "requireNarrationMatch=true 但一条 narration 都没比过（不许读成通过）");
+                    return Capability.ActionResult.fail(d);
+                }
+            } else {
+                ratio = (double) hit / total;
+                narrationCheck = "checked（命中 " + hit + "/" + total + "）";
+                if (ratio < minR) {
+                    String msg = "narration 逐字命中率 " + String.format(java.util.Locale.ROOT, "%.0f%%", ratio * 100)
+                            + " < " + String.format(java.util.Locale.ROOT, "%.0f%%", minR * 100) + "，未命中例: " + String.join(" / ", misses);
+                    if (requireMatch) bad.add(msg); else warns.add(msg);
+                }
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("shots", shots);
             out.put("charsChecked", charsChecked);
+            out.put("charsUnmapped", charsUnmapped);
             out.put("anchorsChecked", anchors.size());
             out.put("anchorsOk", anchorsOk);
             out.put("narrationTotal", total);
             out.put("narrationHit", hit);
+            out.put("narrationCheck", narrationCheck);
             out.put("novelFiles", novelFiles);
             if (!bad.isEmpty()) {
                 out.put("violations", bad);
                 out.put("why", "小说↔分镜一致性未过（" + bad.size() + " 项）");
+                if (!warns.isEmpty()) out.put("warns", warns);
                 return Capability.ActionResult.fail(out);
             }
             if (!warns.isEmpty()) out.put("warns", warns);
-            out.put("note", "小说↔分镜一致性通过（角色 " + charsChecked + " / 锚点 " + anchorsOk + "/" + anchors.size()
-                    + " / narration 命中 " + hit + "/" + total + "）");
+            out.put("note", "小说↔分镜一致性通过（角色 " + charsChecked + " 已核 / " + charsUnmapped + " 未提供映射"
+                    + " / 锚点 " + anchorsOk + "/" + anchors.size()
+                    + " / narration " + (total == 0 ? "UNVERIFIED" : hit + "/" + total) + "）");
             return Capability.ActionResult.pass(out);
         } catch (Exception e) {
             return Capability.ActionResult.fail(Map.of("why", "解析失败: " + e));
         }
     }
 
+    /** 阈值解析：缺省 0.5；给了但非数字/越界 → NaN（调用方 FAIL）——静默取默认会把写错的配置换成另一条判据。 */
     private static double narrationMinRatio(Map<String, Object> args) {
-        if (args.get("narrationMinRatio") instanceof Number n) return n.doubleValue();
-        try { return Double.parseDouble(String.valueOf(args.get("narrationMinRatio"))); }
-        catch (Exception e) { return 0.5; }
+        Object v = args.get("narrationMinRatio");
+        if (v == null) return 0.5;
+        double d;
+        if (v instanceof Number n) d = n.doubleValue();
+        else {
+            try { d = Double.parseDouble(String.valueOf(v).trim()); }
+            catch (Exception e) { return Double.NaN; }
+        }
+        if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d > 1) return Double.NaN;
+        return d;
     }
 
     private static String clipN(String s) {
@@ -300,14 +384,23 @@ public final class GatesPlugin implements Capability {
     // 绝不"跳过继续"（把"素材没就绪"静默变成"糊片交付"是 2026-10-03 首发出片事故的根因）。
     // 定位：这是**最便宜的检查**（纯 exists），按"风险前移"放工作流最前段。
     public static Capability.ActionResult requires(Map<String, Object> args) {
+        List<Object> reqs = Json.arrOr(args, "requires");
+        Map<String, Object> out = new LinkedHashMap<>();
+        // 空列表 = 全链最前面那道 fail-closed 关卡没配置。旧实现 checked=0 直接 PASS，
+        // 于是"没配置"与"检查通过"同形（门禁消失得无影无踪）→ 必须 FAIL 点名。
+        if (reqs.isEmpty()) {
+            out.put("checked", 0);
+            out.put("why", "requires 未配置（空列表）：内容包存在性检查是 fail-closed 关卡，"
+                    + "\"没配置\"不得报成\"检查通过\"——请补 requires 清单，或删掉这个 stage");
+            return Capability.ActionResult.fail(out);
+        }
         List<String> missing = new ArrayList<>();
         int n = 0;
-        for (Object o : Json.arrOr(args, "requires")) {
+        for (Object o : reqs) {
             String p = String.valueOf(o);
             n++;
             if (!Files.exists(Path.of(p))) missing.add(p);
         }
-        Map<String, Object> out = new LinkedHashMap<>();
         out.put("checked", n);
         if (!missing.isEmpty()) {
             out.put("missing", missing);
@@ -321,7 +414,8 @@ public final class GatesPlugin implements Capability {
     // args: { shotsDir, shotsPrefix="sr", shotsSuffix=".mp4", fps, storyboard?, framesDefault, ffmpeg? }
     // ⚠ 本机 JDK 含捕获组的正则一律匹配失败（环境魔改，见 README）→ 镜号用前缀/后缀手工解析，零正则。
     public static Capability.ActionResult shotDurations(Map<String, Object> args) {
-        String dir = Json.str(args, "shotsDir");
+        String dir = Json.strOr(args, "shotsDir", null);
+        if (dir == null || dir.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 shotsDir"));
         String prefix = Json.strOr(args, "shotsPrefix", "sr");
         String suffix = Json.strOr(args, "shotsSuffix", ".mp4");
         long fps = Json.longOr(args, "fps", 16);
@@ -335,18 +429,26 @@ public final class GatesPlugin implements Capability {
 
         Map<Integer, Long> framesByShot = new LinkedHashMap<>();
         String storyboard = Json.strOr(args, "storyboard", null);
-        if (storyboard != null) {
-            try {
-                Map<String, Object> sb = Json.parseObj(Files.readString(Path.of(storyboard)));
-                int i = 1;
-                for (Object o : Json.arr(sb, "shots")) {
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> shot = (Map<String, Object>) o;
-                    framesByShot.put(i++, Json.longOr(shot, "frames", framesDefault));
-                }
-            } catch (Exception e) {
-                return Capability.ActionResult.fail(Map.of("why", "分镜表解析失败: " + e));
+        // 没有计划时长就没有"对账对象"：旧实现照旧 PASS（一个镜头都没量）——空集合恒真的典型。
+        if (storyboard == null || storyboard.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why",
+                    "未提供 storyboard：逐镜时长没有计划值可比对，等于一个镜头都没量到，不得报 PASS"
+                            + "（要单独记录时长请用别的 action，不要借 G1 的名义）"));
+        }
+        try {
+            Map<String, Object> sb = Json.parseObj(Files.readString(Path.of(storyboard)));
+            int i = 1;
+            for (Object o : Json.arr(sb, "shots")) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> shot = (Map<String, Object>) o;
+                framesByShot.put(i++, Json.longOr(shot, "frames", framesDefault));
             }
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "分镜表解析失败: " + e));
+        }
+        if (framesByShot.isEmpty()) {
+            return Capability.ActionResult.fail(Map.of("why",
+                    "storyboard 的 shots 为空：没有可对账的镜头（0 镜必 FAIL——否则就是拿空集合报通过）"));
         }
 
         Map<Integer, Double> actualByShot = new LinkedHashMap<>();
@@ -399,6 +501,10 @@ public final class GatesPlugin implements Capability {
         }
         out.put("found", found);
         out.put("deviations", deviations);
+        if (found == 0) {   // 双保险：任何路径下"一个镜头都没量到"都不许变成 PASS
+            out.put("why", "一个镜头的时长都没量到（found=0）——空集合不得报 PASS");
+            return Capability.ActionResult.fail(out);
+        }
         if (!missing.isEmpty()) {
             out.put("why", "缺镜文件: " + missing);
             return Capability.ActionResult.fail(out);
@@ -409,13 +515,20 @@ public final class GatesPlugin implements Capability {
     // ── G2 音段核验 ─────────────────────────────────────────────────────────
     // args: { audioDir, pattern, expectedCount, requireTag?, runTag?, freshMinutes? }
     public static Capability.ActionResult audioSegments(Map<String, Object> args) {
-        String dir = Json.str(args, "audioDir");
+        String dir = Json.strOr(args, "audioDir", null);
+        if (dir == null || dir.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 audioDir"));
         long expected = Json.longOr(args, "expectedCount", -1);
         boolean requireTag = Json.boolOr(args, "requireTag", false);
         String runTag = Json.strOr(args, "runTag", "");
         long freshMin = Json.longOr(args, "freshMinutes", 720);
         Path d = Path.of(dir);
         if (!Files.isDirectory(d)) return Capability.ActionResult.fail(Map.of("why", "audioDir 不存在: " + dir));
+        // requireTag=true 但没给 runTag：旧实现里 `!n.startsWith("")` 恒真 →
+        // 这条判据恒通过且无任何提示（配置非法必须点名，不能变成"永远通过"）。
+        if (requireTag && (runTag == null || runTag.isBlank())) {
+            return Capability.ActionResult.fail(Map.of("why",
+                    "requireTag=true 但 runTag 为空：命名前缀判据会退化成恒真（任何文件名都以空串开头）——请补 runTag"));
+        }
 
         // ⚠ 本机 JDK 正则引擎不可信（特定 pattern/输入组合静默 no-match，见 README）
         //   ——音段识别改用 前缀+数字中缀+后缀 手工解析，零正则
@@ -432,6 +545,9 @@ public final class GatesPlugin implements Capability {
         List<String> stale = new ArrayList<>();
         List<String> untagged = new ArrayList<>();
         List<String> foreign = new ArrayList<>();
+        // stat 失败的文件旧实现被空 catch 静默丢掉 → matched 少算、数量判据拿着残缺统计下结论。
+        // 这里计数留痕：统计不全时不许把结论说成可信。
+        List<String> unreadable = new ArrayList<>();
         long now = System.currentTimeMillis();
         try (Stream<Path> ls = Files.list(d)) {
             ls.filter(Files::isRegularFile).forEach(f -> {
@@ -456,7 +572,9 @@ public final class GatesPlugin implements Capability {
                         long ageMin = (now - Files.getLastModifiedTime(f).toMillis()) / 60000;
                         if (ageMin > freshMin) foreign.add(n + "(" + ageMin + "min)"); // 旧残留=本次事故来源，必须可见
                     }
-                } catch (Exception ignored) { }
+                } catch (Exception e) {
+                    unreadable.add(n + "（" + e + "）");
+                }
             });
         } catch (Exception e) {
             return Capability.ActionResult.fail(Map.of("why", "audioDir 读取失败: " + e));
@@ -467,6 +585,11 @@ public final class GatesPlugin implements Capability {
         out.put("foreignOld", foreign);
         out.put("stale", stale);
         out.put("untagged", untagged);
+        if (!unreadable.isEmpty()) {
+            out.put("unreadable", unreadable);
+            out.put("why", "有 " + unreadable.size() + " 个文件读不到 stat（未统计进 matched，数量判据不可信）: " + unreadable);
+            return Capability.ActionResult.fail(out);
+        }
         if (expected >= 0 && matched.size() != expected) {
             out.put("why", "音段数量不符: 期望 " + expected + " 实测 " + matched.size()
                     + (foreign.isEmpty() ? "" : "；旧残留: " + foreign));
@@ -474,7 +597,16 @@ public final class GatesPlugin implements Capability {
         }
         if (!stale.isEmpty()) { out.put("why", "音段过旧(非本次产物?): " + stale); return Capability.ActionResult.fail(out); }
         if (!untagged.isEmpty()) { out.put("why", "音段缺 runTag 前缀: " + untagged); return Capability.ActionResult.fail(out); }
-        if (!foreign.isEmpty()) out.put("warn", "发现旧残留文件（未拦，但必须人工清理）: " + foreign);
+        if (!foreign.isEmpty()) {
+            // 旧残留（非本批命名、且超过 freshMinutes 的老文件）正是"旧产物混进本次混音"的事故来源。
+            // requireTag=true 表示调用方只认本批带 tag 的产物 → 残留即 FAIL；
+            // 未强制时保留 warn（存量项目音频目录里常有历史遗留，不许把门禁变成没人看得懂的红）。
+            if (requireTag) {
+                out.put("why", "音段目录存在非本批旧残留（requireTag=true：只认带 runTag 的本次产物）: " + foreign);
+                return Capability.ActionResult.fail(out);
+            }
+            out.put("warn", "发现旧残留文件（未拦，但必须人工清理）: " + foreign);
+        }
         return Capability.ActionResult.pass(out);
     }
 
@@ -484,8 +616,12 @@ public final class GatesPlugin implements Capability {
     public static Capability.ActionResult finalCheck(Map<String, Object> args) {
         String ffmpeg = Json.strOr(args, "ffmpeg", "ffmpeg");
         Map<String, Object> out = new LinkedHashMap<>();
-        Path video = Path.of(Json.str(args, "video"));
-        Path audio = Path.of(Json.str(args, "audio"));
+        String videoArg = Json.strOr(args, "video", null);
+        String audioArg = Json.strOr(args, "audio", null);
+        if (videoArg == null || videoArg.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 video"));
+        if (audioArg == null || audioArg.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 audio"));
+        Path video = Path.of(videoArg);
+        Path audio = Path.of(audioArg);
         if (!Files.exists(video)) return Capability.ActionResult.fail(Map.of("why", "成片不存在: " + video));
         if (!Files.exists(audio)) return Capability.ActionResult.fail(Map.of("why", "音轨不存在: " + audio));
 
@@ -501,38 +637,79 @@ public final class GatesPlugin implements Capability {
             return Capability.ActionResult.fail(out);
         }
 
-        // ② 分辨率
+        // ② 分辨率（未配置 → 显式 UNVERIFIED：判据不许静默消失，否则 out 里像个"已检项"）
         String expectRes = Json.strOr(args, "expectResolution", null);
-        if (expectRes != null) {
+        if (expectRes == null || expectRes.isBlank()) {
+            out.put("resolution", "UNVERIFIED（未配置 expectResolution：分辨率未校验）");
+        } else {
             String res = Proc.videoResolution(ffmpeg, video);
             out.put("resolution", res);
             if (!expectRes.equals(res)) {
                 out.put("why", "分辨率不符: 期望 " + expectRes + " 实测 " + res);
                 return Capability.ActionResult.fail(out);
             }
+            out.put("resolutionCheck", "checked（期望 " + expectRes + "）");
         }
 
-        // ③ 字幕
+        // ③ 字幕：本次只做**结构**判据（存在/非空/可解析条数/末条不超音轨）。
+        //    逐句时间对齐属 subtitle 阶段（那里有 timeline 与音轨实测），此处不假装已检——
+        //    旧实现只 Files.exists(sub)，空字幕、错位字幕全 PASS，而类注释声称"字幕"是硬判据。
         String sub = Json.strOr(args, "subtitle", null);
-        if (sub != null && !Files.exists(Path.of(sub))) {
-            out.put("why", "字幕文件不存在: " + sub);
-            return Capability.ActionResult.fail(out);
+        if (sub == null || sub.isBlank()) {
+            out.put("subtitle", "UNVERIFIED（未配置 subtitle：字幕存在性/结构未校验）");
+        } else {
+            Path sp = Path.of(sub);
+            if (!Files.isRegularFile(sp)) {
+                out.put("why", "字幕文件不存在: " + sub);
+                return Capability.ActionResult.fail(out);
+            }
+            List<String> sl;
+            try {
+                sl = Files.readAllLines(sp, StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                out.put("subtitle", "UNVERIFIED（字幕文件不可读，判不定，不许当作已校验）: " + e);
+                return Capability.ActionResult.fail(out);
+            }
+            SubtitleStat st = subtitleStat(sl);
+            out.put("subtitleCues", st.cues());
+            if (st.cues() == 0) {
+                out.put("why", "字幕文件里没有可识别的时间轴条目（空字幕/格式不符）: " + sub + "（共 " + sl.size() + " 行）");
+                return Capability.ActionResult.fail(out);
+            }
+            if (st.lastEnd() < 0) {
+                out.put("subtitle", "UNVERIFIED（有 " + st.cues() + " 条时间轴，但末条时间戳解析不出，判不定）");
+            } else {
+                out.put("subtitleLastEnd", round2(st.lastEnd()));
+                if (st.lastEnd() > adur + tol) {
+                    out.put("why", "字幕末条结束 " + round2(st.lastEnd()) + "s 超出音轨 " + round2(adur)
+                            + "s（字幕错位/多余，末条不该长过音轨）");
+                    return Capability.ActionResult.fail(out);
+                }
+                out.put("subtitleCheck", "checked（结构：" + st.cues() + " 条、末条 " + round2(st.lastEnd())
+                        + "s ≤ 音轨 " + round2(adur) + "s；逐句对齐判据在 subtitle 阶段，本次未验）");
+            }
         }
 
         // ④ 素材版本戳（分镜表 + 角色参考图 —— 防"旧脸进成片"复发）
         String sbPath = Json.strOr(args, "storyboard", null);
-        String stamp = null;
-        if (sbPath != null) {
-            stamp = assetStamp(Path.of(sbPath),
-                    Json.strOr(args, "charRefsDir", null) == null ? null : Path.of(Json.strOr(args, "charRefsDir", null)));
+        if (sbPath == null || sbPath.isBlank()) {
+            out.put("assetStamp", "UNVERIFIED（未配置 storyboard：素材版本戳未计算）");
+        } else {
+            String refArg = Json.strOr(args, "charRefsDir", null);
+            String stamp = assetStamp(Path.of(sbPath), refArg == null || refArg.isBlank() ? null : Path.of(refArg));
             if (stamp == null) return Capability.ActionResult.fail(Map.of("why",
                     "素材版本戳计算失败（不可读素材的具体文件名见上一行 [gates] 日志）"));
             out.put("assetStamp", stamp);
             String expected = Json.strOr(args, "expectedAssetStamp", null);
-            if (expected != null && !expected.equals(stamp)) {
+            if (expected == null || expected.isBlank()) {
+                // out 里有 assetStamp 会让人以为"比对过了"——这里说清：只算了本次戳，没和已验收版本比。
+                out.put("assetStampLock", "UNVERIFIED（未配置 expectedAssetStamp：防旧脸复发未生效，本次戳仅供人工回填）");
+            } else if (!expected.equals(stamp)) {
                 out.put("why", "素材版本漂移：成片所用素材与已验收版本不一致（防旧定妆照复发）。"
                         + " 期望 " + expected + " 实测 " + stamp);
                 return Capability.ActionResult.fail(out);
+            } else {
+                out.put("assetStampLock", "checked（与 expectedAssetStamp 一致）");
             }
         }
 
@@ -554,11 +731,74 @@ public final class GatesPlugin implements Capability {
         } else if (Json.boolOr(args, "requireWhisper", false)) {
             out.put("why", "UNVERIFIED：requireWhisper=true 但未提供 transcript（不许读成通过）");
             return Capability.ActionResult.fail(out);
+        } else if (transcript != null && !transcript.isBlank()) {
+            // 给了转写却没给分镜表：比不了，但也不许当成"没要求所以没查"（那是把判不定说成无此项）
+            out.put("whisper", "UNVERIFIED（提供了 transcript 但未配置 storyboard，台词无法比对）");
         } else {
             out.put("whisper", "UNVERIFIED（未提供转写文件，且未要求强制）");
         }
 
         return Capability.ActionResult.pass(out);
+    }
+
+    /** 字幕结构体检结果：时间轴条数 + 末条结束秒（解析不出为 -1）。 */
+    record SubtitleStat(int cues, double lastEnd) { }
+
+    /**
+     * SRT/VTT 结构体检（手工扫 "-->"，零正则——本机 JDK 正则不可信）。
+     * 只回答"有几条时间轴、最晚结束到哪"——逐句是否对得上音轨属 subtitle 阶段，本门禁不越权声称。
+     */
+    private static SubtitleStat subtitleStat(List<String> lines) {
+        int cues = 0;
+        double lastEnd = -1;
+        for (String l : lines) {
+            int a = l.indexOf("-->");
+            if (a < 0) continue;
+            cues++;
+            double t = srtTime(l.substring(a + 3).trim());
+            if (t > lastEnd) lastEnd = t;
+        }
+        return new SubtitleStat(cues, lastEnd);
+    }
+
+    /** "HH:MM:SS,mmm" / "MM:SS.mmm" → 秒（含毫秒）；读不出返回 -1（判不定，不许当 0 用）。 */
+    static double srtTime(String s) {
+        int[] v = {0, 0};
+        int filled = 0;
+        int n = 0;
+        boolean hasDigit = false;
+        int i = 0;
+        for (; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') { n = n * 10 + (c - '0'); hasDigit = true; continue; }
+            if (c == ':') {
+                if (filled >= 2) return -1;
+                v[filled++] = n;
+                n = 0;
+                hasDigit = false;
+                continue;
+            }
+            if ((c == ',' || c == '.') && filled >= 1 && hasDigit) break;   // 进入小数部分
+            if (c == ' ') break;                                            // SRT 设定后缀（align:… 之类）
+            return -1;
+        }
+        if (!hasDigit) return -1;
+        double base;
+        if (filled == 2) base = v[0] * 3600 + v[1] * 60 + n;
+        else if (filled == 1) base = v[0] * 60 + n;
+        else return -1;
+        // 小数部分（SRT 用 ','、VTT 用 '.'，通常 3 位毫秒）——丢掉它会少算最多 1s，
+        // 而"末条是否超出音轨"正是拿这个值比的（00:00:02,500 曾算成 2.0s）。
+        if (i < s.length() && (s.charAt(i) == ',' || s.charAt(i) == '.')) {
+            double scale = 0.1;
+            for (int j = i + 1; j < s.length(); j++) {
+                char c = s.charAt(j);
+                if (c < '0' || c > '9') break;
+                base += (c - '0') * scale;
+                scale /= 10;
+            }
+        }
+        return base;
     }
 
     /** 手工数正则里的捕获组：'(' 且非转义且非 '(?' —— 本机 JDK 没有 Pattern.groupCount()。 */

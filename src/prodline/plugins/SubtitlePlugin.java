@@ -49,6 +49,16 @@ public final class SubtitlePlugin implements Capability {
         double tlTailSec = 0.0;   // 时间轴自带的混音尾巴（对齐口径要用它）
 
         String tl = Json.strOr(args, "timeline", null);
+        // ★ 2026-10-04：头注写着"时间轴**只**取自 timeline.json（与整轨同源）"，但路径写错时
+        //   旧代码**静默降级**到下面那套自己按 gap 累加的时间轴 —— 字幕与音轨错位，而
+        //   source=measured 看起来一切正常。显式传了 timeline 却不存在 ⇒ 直接 FAIL。
+        //   回退分支只允许"压根没传 timeline"时走。
+        if (tl != null && !tl.isEmpty() && !Files.isRegularFile(Path.of(tl))) {
+            return Capability.ActionResult.fail(Map.of("why",
+                    "显式传了 timeline 但文件不存在：" + tl
+                            + " —— 时间轴只许取自 timeline.json（与音轨同源）；"
+                            + "静默改用另一套按 gap 累加的时间轴会造成字幕与声音错位"));
+        }
         if (tl != null && Files.isRegularFile(Path.of(tl))) {
             Map<String, Object> doc = Json.parseObj(Files.readString(Path.of(tl), StandardCharsets.UTF_8));
             for (Object o : Json.arr(doc, "lines")) {
@@ -87,6 +97,10 @@ public final class SubtitlePlugin implements Capability {
                 cursor = cursor + dur + gap;
             }
             src = "measured";
+            // ★ 2026-10-04：回退分支的尾巴必须与 voice.mix **同源**（同一常量）。
+            //   旧写死 0.0，而整轨按 0.6s 尾巴混出 ⇒ deltaSec 恒 ≈0.6，
+            //   requireAlign=true + 默认容差 0.5 时**必然误判 FAIL**（判据本身错了）。
+            tlTailSec = prodline.plugins.VoicePlugin.DEFAULT_TAIL_SEC;
         }
         if (rows.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "无可字幕内容（timeline/lines 都为空）"));
 
@@ -157,7 +171,7 @@ public final class SubtitlePlugin implements Capability {
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("cmd", cmd.toString());
         d.put("exit", o.code());
-        d.put("stderrTail", o.tail(12));
+        d.put("stderrTail", o.errTail(12));
         if (o.code() != 0 || !Files.exists(out)) {
             d.put("why", "烧录失败 exit=" + o.code() + "（常见原因：字体名不存在 / 字幕文件编码非 UTF-8）");
             return Capability.ActionResult.fail(d);

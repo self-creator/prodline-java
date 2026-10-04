@@ -2,5 +2,6 @@ out/
 build.sources.txt
 runs/
 *.class
-tmpdbg2/
-tmpdbg/
+tmpdbg*/
+_cc_*.log
+watch-task.log

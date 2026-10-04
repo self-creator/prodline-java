@@ -31,17 +31,46 @@ public final class TomatoKnowledge {
     /** 插件内知识库根（相对仓库根；profile 可用 kbDir 覆盖）。 */
     static Path kbRoot(Map<String, Object> args) {
         String override = Json.strOr(args, "kbDir", null);
-        if (override != null) return Path.of(override);
-        // 从本类位置回推仓库根：out/prodline/plugins → 仓库根（构建后）；源码态 src/prodline/plugins
+        if (override != null && !override.isBlank()) return Path.of(override);
+        // 从本类位置回推仓库根：out/prodline/plugins → 仓库根（构建后）；源码态 src/prodline/plugins。
+        // 旧实现只按**进程 CWD** 相对查找，与注释说的"从本类位置回推"不符：
+        // 从别的目录启动（计划任务/keeper/别的 CWD）就找不到知识库，报"知识库缺失"其实是找错了地方。
+        // 同款写法见 workflow/StandardFlows.java 的 CodeSource 定位。
+        try {
+            Path code = Path.of(TomatoKnowledge.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path base = Files.isDirectory(code) ? code : code.getParent();
+            Path near = base.resolve("knowledge").resolve("tomato");
+            if (Files.exists(near.resolve("SKILL.md"))) return near.toAbsolutePath().normalize();
+            Path parent = base.getParent();
+            if (parent != null) {
+                Path up = parent.resolve("knowledge").resolve("tomato");
+                if (Files.exists(up.resolve("SKILL.md"))) return up.toAbsolutePath().normalize();
+            }
+        } catch (Exception ignore) {
+            // CodeSource 拿不到（非常规装载）：退回 CWD 相对查找，不在这里报错——路径非法由调用方 FAIL
+        }
         for (Path candidate : List.of(Path.of("knowledge/tomato"), Path.of("../knowledge/tomato"))) {
             if (Files.exists(candidate.resolve("SKILL.md"))) return candidate.toAbsolutePath().normalize();
         }
         return Path.of("knowledge/tomato").toAbsolutePath().normalize();
     }
 
+    /** kbDir 入参守卫：类型不符或路径非法 → FAIL+可读 why（不让 InvalidPathException 冒成 ERROR 栈）。 */
+    private static Capability.ActionResult kbDirBad(Map<String, Object> args, Exception e) {
+        return Capability.ActionResult.fail(Map.of("why",
+                "kbDir 入参非法（应为字符串路径）: " + args.get("kbDir") + (e == null ? "" : " — " + e)));
+    }
+
     // ── tomato.knowledge：在位校验 + 资源地图 ────────────────────────────────
     public static Capability.ActionResult knowledge(Map<String, Object> args) {
-        Path root = kbRoot(args);
+        Object kbArg = args.get("kbDir");
+        if (kbArg != null && !(kbArg instanceof String)) return kbDirBad(args, null);
+        Path root;
+        try {
+            root = kbRoot(args);
+        } catch (RuntimeException e) {
+            return kbDirBad(args, e);
+        }
         if (!Files.exists(root.resolve("SKILL.md")))
             return Capability.ActionResult.fail(Map.of("why", "知识库缺失: " + root + "/SKILL.md 不存在"));
         int refs = 0, scripts = 0;
@@ -85,15 +114,22 @@ public final class TomatoKnowledge {
     // ── tomato.tool：白名单调用诊断脚本 ──────────────────────────────────────
     // args: { tool, args?(字符串列表), python?, timeoutSec?, kbDir? }
     public static Capability.ActionResult tool(Map<String, Object> args) {
-        String name = Json.str(args, "tool");
+        String name = Json.strOr(args, "tool", null);
         if (name == null || name.isBlank()) return Capability.ActionResult.fail(Map.of("why", "缺 tool 名"));
+        Object kbArg = args.get("kbDir");
+        if (kbArg != null && !(kbArg instanceof String)) return kbDirBad(args, null);
         // 白名单双保险：① 纯 ASCII 标识符手校（本机 GBK/正则坑）；② 文件必须实存于 scripts/
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             boolean okChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
             if (!okChar) return Capability.ActionResult.fail(Map.of("why", "tool 名含非法字符: " + name));
         }
-        Path root = kbRoot(args);
+        Path root;
+        try {
+            root = kbRoot(args);
+        } catch (RuntimeException e) {
+            return kbDirBad(args, e);
+        }
         Path script = root.resolve("scripts").resolve(name.endsWith(".py") ? name : name + ".py");
         if (!Files.exists(script)) return Capability.ActionResult.fail(Map.of("why", "脚本不存在: " + script));
         // 符号链接逃逸防护（V1 复检 DeepSeek）：规范化后必须仍在 scripts/ 真实目录内

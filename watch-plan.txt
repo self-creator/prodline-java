@@ -1,0 +1,8 @@
+# prodline watch sentinel - task list. One ABSOLUTE profile path per line.
+# Lines starting with # are comments; empty lines are skipped.
+# The sentinel (every 10 min) looks for an unfinished run of the SAME
+# config (profileSha) and resumes it. No unfinished run -> nothing happens.
+# runsDir inside the profile should be an ABSOLUTE path too (the sentinel
+# working dir is this repository root).
+# Example (remove the leading # to arm):
+#   D:/project/code/prodline-java/profiles/example-h3native.json

@@ -7,6 +7,7 @@ import prodline.kernel.EventBus;
 import prodline.plugins.GatesPlugin;
 import prodline.util.Json;
 import prodline.workflow.Ledger;
+import prodline.workflow.RunRegistry;
 import prodline.workflow.WorkflowEngine;
 
 import java.nio.charset.StandardCharsets;
@@ -14,7 +15,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -23,17 +26,33 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 内置自检：零 GPU、零网络、零子进程，全部进程内完成。
+ * 内置自检：零 GPU、零外部网络；子进程仅限 ffmpeg 就位实测（见 t27 开头的 ffmpegProbe）。
  * 纪律：每个守卫必须配"反向自检"（恒真的守卫和恒假的守卫一样没用）。
+ * <p>2026-10-04 加"执行条数"闸门（{@link #EXPECTED_CHECKS}）：本轮实测过一次"只跑了 22 条却全绿"——
+ * 在 cwd 不是仓库根时 {@code Files.walk(Path.of("src"))} 抛异常，被 runAll 的唯一 catch 兜住，
+ * 后面 T21–T41 一条没跑，输出与正常次长得一模一样。所以条数必须显式断言。
  */
 public final class SelfTest {
 
     private static final List<String> FAILURES = new ArrayList<>();
     private static int passed = 0;
 
+    /**
+     * 断言总条数——**必须与实际 check() 调用数一致**（改动断言时同步改）。
+     * 为什么要写死：本轮实测过"只跑了 22 条却全绿"（cwd 不对时 walk("src") 抛异常被兜住，
+     * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
+     * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
+     */
+    private static final int EXPECTED_CHECKS = 118;   // 改断言后按输出提示同步改
+
+    /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
+    private static int executedChecks = 0;
+
     public static int runAll() {
         System.out.println("── prodline selftest ─────────────────");
+        executedChecks = 0;
         try {
+            cwdPreconditions();
             t01_jsonRoundtrip();
             t02_jsonErrors();
             t03_loaderTopoAndCycle();
@@ -74,16 +93,184 @@ public final class SelfTest {
             t39_stageGatesCoverage();
             t40_deliverCompliance();
             t41_migrationCoverage();
+            t42_buildFreshness();
+            t43_flowDeadLinkSentinel();
+            t44_standardFlowLintAll();
+            t45_runGovernance();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
+        // 条数闸门：少跑了就必须红，且把正确数字打出来给人照抄
+        int ran = executedChecks;                       // 闸门自身那一条不计入"执行条数"
+        boolean countOk = ran == EXPECTED_CHECKS;
+        check("T00 自检条数闸门：执行 " + ran + "/" + EXPECTED_CHECKS
+                        + "（少跑=静默降级，必须红；数字不符就把 EXPECTED_CHECKS 改成 " + ran + "）",
+                countOk, countOk ? null : "实际 " + ran + " 条 ≠ 期望 " + EXPECTED_CHECKS
+                        + " 条：EXPECTED_CHECKS 应改为 " + ran);
         System.out.println("──────────────────────────────────────");
-        System.out.println(passed + " 通过, " + FAILURES.size() + " 失败");
+        System.out.println(passed + " 通过, " + FAILURES.size() + " 失败 (执行 " + ran + "/"
+                + EXPECTED_CHECKS + ")");
+        if (ran < EXPECTED_CHECKS) {
+            System.out.println("  ⚠ 执行条数偏少：某条用例在入口就 return 了（如 ffmpeg 实测不可用 ⇒ "
+                    + "T27/T28/T30/T31/T32 各只留一条守卫红）。先看上面哪条守卫红了，别把它当成偶发。");
+        }
         for (String f : FAILURES) System.out.println("  ✗ " + f);
         return FAILURES.isEmpty() ? 0 : 1;
     }
 
+    // ── T45 运行治理层（RunRegistry：登记/发现/守护决策，引擎之上）──────────
+    private static void t45_runGovernance() throws Exception {
+        Path root = Files.createTempDirectory("t45gov");
+        try {
+            Path reg = root.resolve("reg");
+            Path runs = root.resolve("runs");
+            Files.createDirectories(reg);
+            Files.createDirectories(runs);
+
+            // ① canonical：键序无关 + 内容敏感（profileSha 指纹的地基）
+            Map<String, Object> ma = new LinkedHashMap<>();
+            ma.put("flow", "drama-episode");
+            ma.put("paths", Map.of("b", 2, "a", 1));
+            Map<String, Object> mb = new LinkedHashMap<>();
+            mb.put("paths", Map.of("a", 1, "b", 2));
+            mb.put("flow", "drama-episode");
+            boolean canonSame = Json.canonical(ma).equals(Json.canonical(mb));
+            check("T45 canonical: 键序无关（同内容异序 → 同串）", canonSame,
+                    Json.canonical(ma) + " vs " + Json.canonical(mb));
+            ma.put("extra", 1);
+            check("T45 canonical: 内容不同 → 串必不同", !Json.canonical(ma).equals(Json.canonical(mb)), null);
+
+            // ② profileSha：稳定 + 区分 + 64 位 hex 形状
+            Map<String, Object> p1 = Json.parseObj("{\"x\":1,\"y\":{\"b\":2,\"a\":3}}");
+            Map<String, Object> p2 = Json.parseObj("{\"y\":{\"a\":3,\"b\":2},\"x\":1}");
+            Map<String, Object> p3 = Json.parseObj("{\"x\":2,\"y\":{\"a\":3,\"b\":2}}");
+            String s1 = RunRegistry.profileSha(p1), s2 = RunRegistry.profileSha(p2), s3 = RunRegistry.profileSha(p3);
+            check("T45 profileSha: 同配置同指纹/异配置异指纹/64hex",
+                    s1.equals(s2) && !s1.equals(s3) && s1.length() == 64, s1 + "/" + s2 + "/" + s3);
+
+            // ③ 登记写读回 + 状态判定 + 终态
+            Map<String, Object> init = new LinkedHashMap<>();
+            init.put("runId", "20261004-000000-ffff");
+            init.put("flow", "drama-episode/v1");
+            init.put("profileSha", "abc");
+            init.put("status", RunRegistry.RUNNING);
+            RunRegistry.write(reg, init);
+            Map<String, Object> back = RunRegistry.read(reg);
+            check("T45 登记: 写读回字段一致", back != null && "20261004-000000-ffff".equals(back.get("runId"))
+                    && "abc".equals(back.get("profileSha")), String.valueOf(back));
+            check("T45 continuable: RUNNING/FAILED 可续，DONE/null 不可续",
+                    RunRegistry.continuable(Map.of("status", RunRegistry.RUNNING))
+                            && RunRegistry.continuable(Map.of("status", RunRegistry.FAILED))
+                            && !RunRegistry.continuable(Map.of("status", RunRegistry.DONE))
+                            && !RunRegistry.continuable(null), null);
+            RunRegistry.finish(reg, 0, "DONE");
+            check("T45 finish: rc=0 → DONE 终态（不可续）",
+                    !RunRegistry.continuable(RunRegistry.read(reg)), String.valueOf(RunRegistry.read(reg)));
+
+            // ④ scan：收录/排除/新→旧/sha 过滤/未登记上报
+            Path rOld = Files.createDirectories(runs.resolve("20261004-010000-aaaa"));
+            Path rNew = Files.createDirectories(runs.resolve("20261004-020000-bbbb"));
+            Path rDone = Files.createDirectories(runs.resolve("20261004-030000-cccc"));
+            Path rOther = Files.createDirectories(runs.resolve("20261004-040000-dddd"));
+            Path rLegacy = Files.createDirectories(runs.resolve("20261004-050000-eeee"));
+            RunRegistry.write(rOld, Map.of("runId", "old", "status", RunRegistry.RUNNING, "profileSha", "abc", "flow", "f"));
+            RunRegistry.write(rNew, Map.of("runId", "new", "status", RunRegistry.FAILED, "profileSha", "abc", "flow", "f"));
+            RunRegistry.write(rDone, Map.of("runId", "done", "status", RunRegistry.DONE, "profileSha", "abc", "flow", "f"));
+            RunRegistry.write(rOther, Map.of("runId", "other", "status", RunRegistry.RUNNING, "profileSha", "zzz", "flow", "f"));
+            Files.writeString(rLegacy.resolve("ledger.jsonl"), "{}\n");
+            var all = RunRegistry.scan(runs, null);
+            var matched = RunRegistry.scan(runs, "abc");
+            boolean scanOk = all.continuableRuns().size() == 3
+                    && all.continuableRuns().get(0).dir().getFileName().toString().endsWith("dddd")
+                    && matched.continuableRuns().size() == 2
+                    && matched.continuableRuns().get(0).dir().getFileName().toString().endsWith("bbbb")
+                    && matched.continuableRuns().get(1).dir().getFileName().toString().endsWith("aaaa")
+                    && all.unregisteredDirs().size() == 1;
+            check("T45 scan: 新→旧排序/DONE 排除/sha 过滤/未登记上报", scanOk,
+                    "all=" + all.continuableRuns().size() + " matched=" + matched.continuableRuns().size()
+                            + " unreg=" + all.unregisteredDirs().size());
+
+            // ⑤ 守护决策表（watch 的重启策略，纯逻辑钉死）
+            check("T45 watch: rc0→收工, rc1→人工（红灯=输入问题，重启不解决）",
+                    RunRegistry.watchDecision(0, 5) == 0 && RunRegistry.watchDecision(1, 5) == 2, null);
+            check("T45 watch: rc2/rc4→配置错误（重启无意义）",
+                    RunRegistry.watchDecision(2, 5) == 3 && RunRegistry.watchDecision(4, 5) == 3, null);
+            check("T45 watch: 崩溃/锁占用→有额度重启、无额度转人工",
+                    RunRegistry.watchDecision(3, 2) == 1 && RunRegistry.watchDecision(3, 0) == 2
+                            && RunRegistry.watchDecision(137, 1) == 1 && RunRegistry.watchDecision(137, 0) == 2, null);
+
+            // ⑥ 子进程命令：同一 JVM/classpath 拉 run --continue
+            List<String> cmd = RunRegistry.childRunCommand("p.json");
+            check("T45 子进程命令: java + prodline.Main run --continue + profile",
+                    cmd.get(0).contains("java") && cmd.contains("prodline.Main")
+                            && cmd.contains("run") && cmd.contains("--continue") && cmd.contains("p.json"),
+                    String.join(" ", cmd));
+
+            // ⑦ 托管工单 readPlanFile：UTF-8 优先/GBK 回退/注释空行跳过/缺失容错
+            Path plan = root.resolve("plan.txt");
+            Files.writeString(plan, "# 注释行\n\nx/a.json\n", StandardCharsets.UTF_8);
+            var planLines = RunRegistry.readPlanFile(plan);
+            check("T45 plan: 注释+空行跳过，只留有效行", planLines.size() == 1
+                    && "x/a.json".equals(planLines.get(0)), String.valueOf(planLines));
+            Files.writeString(plan, "/目录/分镜.json\n", StandardCharsets.UTF_8);
+            var utf8Lines = RunRegistry.readPlanFile(plan);
+            check("T45 plan: UTF-8 中文路径（agent 写入）原样读回",
+                    utf8Lines.size() == 1 && "/目录/分镜.json".equals(utf8Lines.get(0)),
+                    String.valueOf(utf8Lines));
+            Files.write(plan, "/目录/分镜.json\n".getBytes(java.nio.charset.Charset.forName("GBK")));
+            var gbkLines = RunRegistry.readPlanFile(plan);
+            check("T45 plan: GBK 中文路径（cmd echo 落盘）回退解码不乱",
+                    gbkLines.size() == 1 && "/目录/分镜.json".equals(gbkLines.get(0)),
+                    String.valueOf(gbkLines));
+            check("T45 plan: 文件不存在 → 空清单（不抛）",
+                    RunRegistry.readPlanFile(root.resolve("nope.txt")).isEmpty(), null);
+
+            // ⑧ 锁探活 probeLockFree：run.lock 是 OS 级 FileLock——进程死 OS 自动释放；
+            //   同 JVM 重叠锁会抛 OverlappingFileLockException → 探活返回 null（判不了），
+            //   行为保证落在 ensureGate：无论 false 还是 null 都拒绝拉起（防叠加）。
+            Path lockDir = Files.createDirectories(root.resolve("lockprobe"));
+            Boolean freeRes = RunRegistry.probeLockFree(lockDir);
+            check("T45 lockProbe: 无锁 → 空闲(true)", Boolean.TRUE.equals(freeRes), String.valueOf(freeRes));
+            Path lockFile = lockDir.resolve("run.lock");
+            Boolean heldRes = null;
+            try (var ch = java.nio.channels.FileChannel.open(lockFile,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+                var lk = ch.tryLock();
+                if (lk != null) {
+                    heldRes = RunRegistry.probeLockFree(lockDir);   // 同 JVM 重叠 → null（保守）
+                    Boolean afterRes = null;
+                    lk.release();
+                    afterRes = RunRegistry.probeLockFree(lockDir);  // 释放后 → 空闲
+                    check("T45 lockProbe: 持锁中非 true 且门控拒绝拉起（防叠加）",
+                            !Boolean.TRUE.equals(heldRes)
+                                    && RunRegistry.ensureGate(RunRegistry.RUNNING, heldRes) == 1,
+                            "held=" + heldRes);
+                    check("T45 lockProbe: 释放后 → 空闲(true)", Boolean.TRUE.equals(afterRes),
+                            String.valueOf(afterRes));
+                } else {
+                    check("T45 lockProbe: 夹具自持锁失败（环境异常）", false, "tryLock=null");
+                }
+            }
+
+            // ⑨ 哨兵门控 ensureGate（「没有任务自动销毁」的决策核心，纯逻辑钉死）
+            check("T45 ensureGate: 无未完成 run → 0（无任务，秒退=自动销毁）",
+                    RunRegistry.ensureGate(null, true) == 0 && RunRegistry.ensureGate(null, null) == 0, null);
+            check("T45 ensureGate: 锁被持/判不了 → 1（保守防叠加，绝不双跑）",
+                    RunRegistry.ensureGate(RunRegistry.RUNNING, false) == 1
+                            && RunRegistry.ensureGate(RunRegistry.RUNNING, null) == 1
+                            && RunRegistry.ensureGate(RunRegistry.FAILED, null) == 1, null);
+            check("T45 ensureGate: 锁空闲 RUNNING(进程死)→2 拉起；FAILED→3 转人工（不自动重烧 GPU）",
+                    RunRegistry.ensureGate(RunRegistry.RUNNING, true) == 2
+                            && RunRegistry.ensureGate(RunRegistry.FAILED, true) == 3, null);
+        } finally {
+            try (Stream<Path> w = Files.walk(root)) {
+                w.sorted((x, y) -> y.toString().compareTo(x.toString())).forEach(f -> f.toFile().delete());
+            } catch (Exception ignore) { /* 夹具清理失败不遮蔽断言结果 */ }
+        }
+    }
+
     private static void check(String name, boolean ok, String detail) {
+        executedChecks++;
         if (ok) { passed++; System.out.println("  ✓ " + name); }
         else { FAILURES.add(name + (detail == null ? "" : " —— " + detail)); System.out.println("  ✗ " + name + "  " + detail); }
     }
@@ -556,6 +743,12 @@ public final class SelfTest {
 
     // ── T19 tomato 知识库 ───────────────────────────────────────────────────
     private static void t19_tomatoKnowledge() throws Exception {
+        // 入口前置：默认知识库以 cwd=仓库根为真相源；cwd 不对就**记 FAIL**，不静默跳过
+        //（2026-10-04：cwd 不对时旧写法会让本条直接失败得莫名其妙，而 T21+ 干脆不跑）
+        boolean kbInPlace = Files.isDirectory(Path.of("knowledge/tomato"))
+                && Files.isReadable(Path.of("knowledge/tomato"));
+        check("T19 前置：knowledge/tomato/ 存在且可读（cwd=" + Path.of("").toAbsolutePath() + "）",
+                kbInPlace, kbInPlace ? null : "以仓库根为 cwd 运行自检");
         // ① 真实知识库在位（vendored knowledge/tomato，工作目录=仓库根跑自检）
         var r1 = prodline.plugins.TomatoKnowledge.knowledge(Map.of());
         boolean real = Capability.ActionResult.PASS.equals(r1.status())
@@ -581,8 +774,14 @@ public final class SelfTest {
         // 协议（src/ + profiles/ + 根目录 *.md + flows/）零盘符、零具体项目名——用户 2026-10-03 立：新协议不得涉及具体项目与盘符
         //（2026-10-03 二扩：README 曾漏出项目名两处而哨兵没拦——文档层也是协议面，一并纳扫）
         List<String> hits = new ArrayList<>();
-        try (Stream<Path> walk = Files.walk(Path.of("src"))) {
-            walk.filter(f -> f.toString().endsWith(".java")).forEach(f -> scan(f, hits));
+        // ⚠ 2026-10-04：src/ 用 walk 直接抛 NoSuchFileException 曾把整个自检从 T21 起掐断（少跑却全绿）。
+        //   这里先显式断言，再扫；缺了记 FAIL 而不是抛异常。
+        if (Files.isDirectory(Path.of("src")) && Files.isReadable(Path.of("src"))) {
+            try (Stream<Path> walk = Files.walk(Path.of("src"))) {
+                walk.filter(f -> f.toString().endsWith(".java")).forEach(f -> scan(f, hits));
+            }
+        } else {
+            hits.add("src/ 目录不存在或不可读（协议面漏扫）");
         }
         try (Stream<Path> md = Files.list(Path.of("."))) {
             md.filter(f -> f.toString().endsWith(".md")).forEach(f -> scan(f, hits));
@@ -598,12 +797,17 @@ public final class SelfTest {
             });
         }
         // 标准编排资产同样属协议，一并纳入洁净哨兵（2026-10-03 新增 flows/）
-        if (Files.isDirectory(Path.of("flows"))) {
+        // ⚠ 2026-10-04：原写法是 `if (Files.isDirectory(...))` —— 目录不在就**静默 continue**，
+        //   于是"漏扫一整块协议面"与"扫过且干净"长得一模一样。现在改为显式断言。
+        boolean flowsDirOk = Files.isDirectory(Path.of("flows")) && Files.isReadable(Path.of("flows"));
+        if (flowsDirOk) {
             try (Stream<Path> ls = Files.list(Path.of("flows"))) {
                 ls.filter(f -> f.toString().endsWith(".json")).forEach(f -> scan(f, hits));
             }
+        } else {
+            hits.add("flows/ 目录不存在或不可读（协议面漏扫）");
         }
-        check("T20 协议洁净: src/+profiles/ 零盘符/零具体项目名", hits.isEmpty(),
+        check("T20 协议洁净: src/+profiles/+flows/ 零盘符/零具体项目名", hits.isEmpty(),
                 hits.size() > 0 ? hits.get(0) + (hits.size() > 1 ? " 等" + hits.size() + "处" : "") : null);
     }
 
@@ -935,12 +1139,21 @@ public final class SelfTest {
         if (run == null) { srv.stop(0); check("T25 h3native.generate 注册可用", false, "未注册"); return; }
 
         // ① 成功路径：$SEED/$PREFIX 替换 + 提交 + 两次轮询完成 + 收产物
+        // ⚠ 模板必须带上"本轮有意使用的核心占位符"（PROMPT/SEED/REF_IMAGE/PREFIX）：
+        //   插件新增了"占位符交叉校验"（2026-10-04，防"vars 里写了模板里没有的槽位"得到假绿 PASS），
+        //   模板缺槽位会直接 FAIL。
+        // ⚠ 还必须给 outputDir：否则产物只有文件名、拼不出绝对路径，插件会 FAIL
+        //   （"ComfyUI 输入没变时走缓存 0.0 秒返回 success 而产物不重写"的防线——拼不出路径就核不了产物）。
         Path tplA = dir.resolve("tpl_a.json");
-        Files.writeString(tplA, "{\"1\":{\"class_type\":\"X\",\"inputs\":{\"seed\": $SEED, \"prefix\": \"$PREFIX\"}}}");
+        Files.writeString(tplA, "{\"1\":{\"class_type\":\"X\",\"inputs\":{\"prompt\": \"$PROMPT\", "
+                + "\"seed\": $SEED, \"ref\": \"$REF_IMAGE\", \"prefix\": \"$PREFIX\"}}}");
+        // 造出 mock 承诺的产物（out.mp4），让"产物真的落地"这条判据有真值
+        Files.writeString(dir.resolve("out.mp4"), "video-bytes");
         var ok = run.run(Map.of(
                 "comfyUrl", "http://127.0.0.1:" + srv.getAddress().getPort(),
                 "templatePath", tplA.toString(), "pollSec", 1, "timeoutSec", 60,
-                "vars", Map.of("SEED", 123, "PREFIX", "abc")));
+                "outputDir", dir.toString(),
+                "vars", Map.of("SEED", 123, "PREFIX", "abc", "PROMPT", "p", "REF_IMAGE", "r.png")));
         boolean passOk = Capability.ActionResult.PASS.equals(ok.status())
                 && String.valueOf(ok.data().get("files")).contains("out.mp4")
                 && lastBody[0].contains("123") && lastBody[0].contains("abc");
@@ -962,12 +1175,8 @@ public final class SelfTest {
     // ── T27 配音链路（mock GSV api_v2；时间轴真相源 = 实测时长累加）────────────
     @SuppressWarnings("unchecked")
     private static void t27_voiceSynthAndMix() throws Exception {
-        // ffmpeg 路径由 build 脚本以 -Dprodline.ffmpeg 注入（src/ 内零盘符：T20 洁净哨兵）
-        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
-        if (!Files.isRegularFile(Path.of(ffmpeg)) && !"ffmpeg".equals(ffmpeg)) {
-            check("T27 voice: ffmpeg 就位", false, "找不到 " + ffmpeg + "（配音链路依赖它测时长）");
-            return;
-        }
+        String ffmpeg = systemFfmpeg();
+        if (!requireFfmpeg("T27 voice")) return;
         com.sun.net.httpserver.HttpServer srv =
                 com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         final boolean[] failMode = {false};
@@ -1084,7 +1293,8 @@ public final class SelfTest {
     // ── T28 字幕（SRT 生成 + 对齐守卫 + 烧录转义）────────────────────────────
     private static void t28_subtitleBuildAndBurn() throws Exception {
         Path dir = Files.createTempDirectory("prodline-t28");
-        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        String ffmpeg = systemFfmpeg();
+        if (!requireFfmpeg("T28 字幕链路")) return;
         Path tl = dir.resolve("timeline.json");
         Files.writeString(tl, "{\"mode\":\"measured\",\"gapSec\":0.35,\"tailSec\":0.6,\"totalSec\":4.45,\"lines\":["
                 + "{\"index\":0,\"who\":\"role_a\",\"text\":\"第一句测试台词，用于校验时间轴累加。\",\"file\":\"l0.wav\",\"start\":0.5,\"end\":2.0,\"duration\":1.5},"
@@ -1182,7 +1392,8 @@ public final class SelfTest {
         Path dir = Files.createTempDirectory("prodline-t30");
         Path w = dir.resolve("long.wav");
         Files.write(w, prodline.plugins.VoicePlugin.silentWav(65.0, 8000));
-        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        String ffmpeg = systemFfmpeg();
+        if (!requireFfmpeg("T30 时长/分辨率解析")) return;
         double d = prodline.util.Proc.durationSec(ffmpeg, w);
         check("T30 Proc.durationSec: 分钟位×60（00:01:05 → 65s，曾漏乘得 6s）",
                 Math.abs(d - 65.0) < 0.3, "got=" + d);
@@ -1200,10 +1411,13 @@ public final class SelfTest {
         }
 
         // ② 配置外置：系统侧（src/ + flows/）不得内嵌任何方言/口音——音色属项目侧数据
+        // ⚠ 原写法 `if (!Files.isDirectory(...)) continue;` 是**静默跳过**：目录不在 ⇒ 报"零方言内嵌"绿灯，
+        //   而实际一个文件都没扫。现在目录缺失直接进 hits（记 FAIL）。
         List<String> hits = new ArrayList<>();
         for (String[] pair : new String[][]{{"src", ".java"}, {"flows", ".json"}}) {
-            if (!Files.isDirectory(Path.of(pair[0]))) continue;
-            try (java.util.stream.Stream<Path> walk = Files.walk(Path.of(pair[0]))) {
+            Path root = Path.of(pair[0]);
+            if (!Files.isDirectory(root)) { hits.add(pair[0] + "/ 目录不存在（配置外置哨兵漏扫）"); continue; }
+            try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
                 walk.filter(f -> f.toString().endsWith(pair[1])).forEach(f -> {
                     try {
                         String t = Files.readString(f);
@@ -1222,7 +1436,8 @@ public final class SelfTest {
     // ── T31 口型能力（lipsync）：plan 切片 / shot 单镜 / batch 批量 ─────────────
     private static void t31_lipsyncPlanShotBatch() throws Exception {
         Path dir = Files.createTempDirectory("prodline-t31");
-        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        String ffmpeg = systemFfmpeg();
+        if (!requireFfmpeg("T31 口型链路")) return;
 
         // ① plan 缺 timeline 必须 FAIL（驱动音频必须与音轨同源，不许另算一套时间）
         Map<String, Object> a0 = new LinkedHashMap<>();
@@ -1330,7 +1545,8 @@ public final class SelfTest {
     // ── T32 画质链路（upscale）：空放大/闪烁检测 + 超分 + 后处理串链 ──────────
     private static void t32_upscaleQualityChain() throws Exception {
         Path dir = Files.createTempDirectory("prodline-t32");
-        String ffmpeg = System.getProperty("prodline.ffmpeg", "ffmpeg");
+        String ffmpeg = systemFfmpeg();
+        if (!requireFfmpeg("T32 画质链路")) return;
         // 造两个小视频当 raw / delivered（只验参数与命令，不跑超分推理）
         Path raw = dir.resolve("raw.mp4");
         Path delivered = dir.resolve("delivered.mp4");
@@ -1595,8 +1811,35 @@ public final class SelfTest {
         a3.put("python", "py");
         a3.put("pluginsDir", "nosuchdir");
         boolean r4 = prodline.plugins.QcGatePlugin.appearance(a3).status().equals(Capability.ActionResult.FAIL);
-        check("T33 质检门禁: 各门缺范围/入参 FAIL；阈值与设备原样透传（口型门默认 CPU 不抢 GPU）",
-                r1 && c0ok && r2 && c1ok && r3 && c2ok && r4, c1 + " | " + c2);
+
+        // ── 正对照（2026-10-04 补）：入参齐备时必须"过校验、进到真正要跑脚本"那一步 ──
+        // 为什么必须有：上面四个 FAIL 若被测 run() 恒返回 FAIL，每一条都成立 ⇒ 空洞。
+        // 判据取"失败原因换了"——校验层放行后，失败来自"脚本不存在/子进程退出码非 0"，
+        // 由 ScriptBridge 在数据里带 script 字段佐证（Fake 不了：ScriptBridge.run 只在
+        // 通过 pluginsDir 目录校验后才写这个字段）。
+        Map<String, Object> p0 = new LinkedHashMap<>();
+        p0.put("python", "py");
+        p0.put("pluginsDir", dir2().toString());
+        p0.put("all", true);
+        var pos0 = prodline.plugins.QcGatePlugin.run(p0);
+        boolean pos0ok = "qc_gate.py".equals(pos0.data().get("script"));
+        Map<String, Object> p2 = new LinkedHashMap<>();
+        p2.put("python", "py");
+        p2.put("pluginsDir", dir2().toString());
+        p2.put("shots", "1-1");
+        var pos2 = prodline.plugins.QcGatePlugin.lipsync(p2);
+        boolean pos2ok = "gate_lipsync.py".equals(pos2.data().get("script"));
+        check("T33 质检门禁: 各门缺范围/入参 FAIL；阈值与设备原样透传（口型门默认 CPU 不抢 GPU）；"
+                        + "入参齐备→PASS 校验层（正对照：run/lipsync 进到脚本层）",
+                r1 && c0ok && r2 && c1ok && r3 && c2ok && r4 && pos0ok && pos2ok,
+                c1 + " | " + c2 + " | 正对照 script=" + pos0.data().get("script") + ","
+                        + pos2.data().get("script"));
+    }
+
+    /** 供"正对照"用的空能力目录（存在即可；脚本不存在 ⇒ 走到脚本层后 FAIL，正是我们要的判据）。 */
+    private static Path dir2() {
+        try { return Files.createTempDirectory("prodline-scriptdir"); }
+        catch (Exception e) { throw new IllegalStateException(e); }
     }
 
     // ── T34 擦字与水印：detect 必挂开关；去水印无输入范围不许跑 ────────────────
@@ -1628,8 +1871,16 @@ public final class SelfTest {
         String c3 = String.join(" ", prodline.plugins.WatermarkPlugin.removeCommand(a3));
         boolean c3ok = c3.contains("--image a.png") && c3.contains("--image b.png")
                 && c3.contains("--keep") && c3.contains("--dry-run");
-        check("T34 擦字/水印: 缺入参 FAIL；detect 必挂 --detect-only；去水印无输入范围 FAIL",
-                r1 && c1ok && c2ok && r2 && c3ok, c1 + " | " + c3);
+        // 正对照：入参齐备时必须过校验层进到脚本层（data 里带 script 字段）
+        Map<String, Object> p1 = new LinkedHashMap<>();
+        p1.put("python", "py");
+        p1.put("pluginsDir", dir2().toString());
+        p1.put("video", video.toString());
+        var pos1 = prodline.plugins.EraseTextPlugin.run(p1);
+        boolean pos1ok = "erase_text.py".equals(pos1.data().get("script"));
+        check("T34 擦字/水印: 缺入参 FAIL；detect 必挂 --detect-only；去水印无输入范围 FAIL；"
+                        + "入参齐备→进脚本层（正对照）",
+                r1 && c1ok && c2ok && r2 && c3ok && pos1ok, c1 + " | " + c3 + " | 正对照=" + pos1.data());
     }
 
     // ── T35 参考图 / 漫剧形态扩展 ───────────────────────────────────────────
@@ -1665,8 +1916,26 @@ public final class SelfTest {
         a4.put("python", "py");
         a4.put("pluginsDir", "nosuchdir");
         boolean r5 = prodline.plugins.DramaExtPlugin.motionScan(a4).status().equals(Capability.ActionResult.FAIL);
-        check("T35 漫剧扩展: 视差缺 layers/out FAIL + 参数透传；无脸豁免两步缺一 FAIL；文字保护/运动量缺入参 FAIL",
-                r1 && c1ok && r2 && r3 && r4 && r5, c1);
+        // 正对照：入参齐备时必须过校验层进到脚本层（缺一个都进不去 ⇒ 上面那些 FAIL 不是恒真）
+        Map<String, Object> p1 = new LinkedHashMap<>();
+        p1.put("python", "py");
+        p1.put("pluginsDir", dir2().toString());
+        p1.put("layers", "layers.json");
+        p1.put("out", "o.mp4");
+        p1.put("dryRun", true);          // 素材不存在也能过校验（dry-run 语义）
+        var pos1 = prodline.plugins.DramaExtPlugin.parallax(p1);
+        Map<String, Object> p2 = new LinkedHashMap<>();
+        p2.put("python", "py");
+        p2.put("pluginsDir", dir2().toString());
+        p2.put("ep", "1");
+        p2.put("declare", true);
+        var pos2 = prodline.plugins.DramaExtPlugin.faceless(p2);
+        boolean posOk = "parallax.py".equals(pos1.data().get("script"))
+                && "faceless_rule.py".equals(pos2.data().get("script"));
+        check("T35 漫剧扩展: 视差缺 layers/out FAIL + 参数透传；无脸豁免两步缺一 FAIL；文字保护/运动量缺入参 FAIL；"
+                        + "入参齐备→进脚本层（正对照）",
+                r1 && c1ok && r2 && r3 && r4 && r5 && posOk,
+                c1 + " | 正对照=" + pos1.data().get("script") + "," + pos2.data().get("script"));
     }
 
     // ── T36 装机与托管运维：动词不串台（同一脚本靠互斥开关区分，最易写错）─────────
@@ -1722,8 +1991,15 @@ public final class SelfTest {
         String c2 = String.join(" ", prodline.plugins.FlowRunPlugin.command(a2));
         boolean c2ok = c2.contains("--manifest wf.json") && c2.contains("--from 3")
                 && c2.contains("--only 5") && c2.contains("--dry-run");
-        check("T37 队列守护/全流程编排: 队列 JSON 缺失或不存在 FAIL；断点续跑与演练参数透传",
-                r1 && r2 && c1ok && c2ok, c1 + " | " + c2);
+        // 正对照：队列 JSON 存在且合法时，必须过校验层进到脚本层
+        Map<String, Object> p1 = new LinkedHashMap<>(a1);
+        p1.put("pluginsDir", dir2().toString());   // 覆盖 "nosuchdir"，否则在 pluginsDir 校验处就 FAIL
+        p1.put("script", "s.md");
+        var pos1 = prodline.plugins.QueueRunnerPlugin.run(p1);
+        boolean pos1ok = "run_queue.py".equals(pos1.data().get("script"));
+        check("T37 队列守护/全流程编排: 队列 JSON 缺失或不存在 FAIL；断点续跑与演练参数透传；"
+                        + "队列在位于→进脚本层（正对照）",
+                r1 && r2 && c1ok && c2ok && pos1ok, c1 + " | " + c2 + " | 正对照=" + pos1.data().get("script"));
     }
 
     // ── T38 配音补齐（定角 / 音轨守卫 / 种子守卫 / 配乐 / 模型拉取）─────────────
@@ -1735,8 +2011,21 @@ public final class SelfTest {
         boolean guard = prodline.plugins.VoicePlugin.seedGuard(a).status().equals(Capability.ActionResult.FAIL);
         boolean bgm = prodline.plugins.VoicePlugin.bgm(a).status().equals(Capability.ActionResult.FAIL);
         boolean models = prodline.plugins.VoicePlugin.ttsModels(a).status().equals(Capability.ActionResult.FAIL);
-        check("T38 配音补齐(定角/音轨守卫/种子守卫/配乐/模型): 缺能力目录一律 FAIL（不静默跳过）",
-                cast && audit && guard && bgm && models, null);
+        // 正对照（本轮补）：入参齐备（有 pluginsDir）时，五个动作都必须过校验层进到脚本层。
+        // 没有这条，上面五个 FAIL 在"run() 恒返回 FAIL"时也全部成立 ⇒ 空洞断言。
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("python", "py");
+        p.put("pluginsDir", dir2().toString());
+        boolean posCast = "cast_roles.py".equals(prodline.plugins.VoicePlugin.cast(p).data().get("script"));
+        boolean posAudit = "audio_guard.py".equals(prodline.plugins.VoicePlugin.audit(p).data().get("script"));
+        boolean posGuard = "seed_voice_guard.py".equals(prodline.plugins.VoicePlugin.seedGuard(p).data().get("script"));
+        boolean posBgm = "fetch_bgm.py".equals(prodline.plugins.VoicePlugin.bgm(p).data().get("script"));
+        boolean posModels = "fetch_tts_models.py".equals(prodline.plugins.VoicePlugin.ttsModels(p).data().get("script"));
+        check("T38 配音补齐(定角/音轨守卫/种子守卫/配乐/模型): 缺能力目录一律 FAIL（不静默跳过）；"
+                        + "齐备→进脚本层（正对照 5/5）",
+                cast && audit && guard && bgm && models
+                        && posCast && posAudit && posGuard && posBgm && posModels,
+                "正对照=" + posCast + posAudit + posGuard + posBgm + posModels);
     }
 
     // ── T39 七阶段门禁补齐：缺必填 FAIL + 参数透传（含 nargs=2 的双值开关）──────
@@ -1774,8 +2063,19 @@ public final class SelfTest {
         a3.put("confirm", java.util.List.of("1-1", "ink"));
         String c3 = String.join(" ", prodline.plugins.GatesPlugin.gateCommandByName("style", a3));
         boolean c3ok = c3.contains("--confirm 1-1 ink");
-        check("T39 七阶段门禁: 缺必填 FAIL（含文件不存在）；画风基线参数透传；--confirm 双值不拆",
-                r1 && r2 && r3 && c2ok && c3ok, c2 + " | " + c3);
+        // 正对照：film 真存在时，必填校验必须放行而进到脚本层（否则上面 r1/r2 恒真无意义）
+        Path realFilm = dir.resolve("real.mp4");
+        Files.writeString(realFilm, "x");
+        Map<String, Object> p1 = new LinkedHashMap<>();
+        p1.put("python", "py");
+        p1.put("pluginsDir", dir2().toString());
+        p1.put("film", realFilm.toString());
+        var pos1 = prodline.plugins.GatesPlugin.gateByName("film", p1);
+        boolean pos1ok = "gate_film.py".equals(pos1.data().get("script"));
+        check("T39 七阶段门禁: 缺必填 FAIL（含文件不存在）；画风基线参数透传；--confirm 双值不拆；"
+                        + "必填齐备→进脚本层（正对照）",
+                r1 && r2 && r3 && c2ok && c3ok && pos1ok,
+                c2 + " | " + c3 + " | 正对照=" + pos1.data().get("script"));
     }
 
     // ── T40 交付与合规标识（AI 标识是硬要求，缺输入不许静默跳过）────────────────
@@ -1800,8 +2100,25 @@ public final class SelfTest {
         String c2 = String.join(" ", prodline.plugins.DeliverPlugin.labelCommand(a2));
         boolean c2ok = c2.contains("--in") && c2.contains("--out") && c2.contains("--head-sec 4.000")
                 && c2.contains("--no-corner");
-        check("T40 交付与合规: 打包缺成片/集号 FAIL；AI 标识缺输入 FAIL + 参数透传",
-                r1 && r2 && r3 && c2ok, c2);
+        // 正对照：film 与 ep 齐备时，校验层必须放行（进到脚本层才有 script 字段）
+        Map<String, Object> p1 = new LinkedHashMap<>();
+        p1.put("python", "py");
+        p1.put("pluginsDir", dir2().toString());
+        p1.put("film", film.toString());
+        p1.put("ep", "1");
+        var pos1 = prodline.plugins.DeliverPlugin.pack(p1);
+        Map<String, Object> p2 = new LinkedHashMap<>();
+        p2.put("python", "py");
+        p2.put("pluginsDir", dir2().toString());
+        p2.put("in", film.toString());
+        p2.put("out", dir.resolve("o2.mp4").toString());
+        var pos2 = prodline.plugins.DeliverPlugin.aiLabel(p2);
+        boolean posOk = "deliver.py".equals(pos1.data().get("script"))
+                && "ai_label.py".equals(pos2.data().get("script"));
+        check("T40 交付与合规: 打包缺成片/集号 FAIL；AI 标识缺输入 FAIL + 参数透传；"
+                        + "输入齐备→进脚本层（正对照）",
+                r1 && r2 && r3 && c2ok && posOk,
+                c2 + " | 正对照=" + pos1.data().get("script") + "," + pos2.data().get("script"));
     }
 
     // ── T41 搬迁覆盖总闸：旧协议全部命令必须已在新协议注册（防漏注册）─────────────
@@ -1844,6 +2161,498 @@ public final class SelfTest {
             check("T41 搬迁覆盖", false, prodline.util.Proc.stack(e));
         } finally {
             bus.close();
+        }
+    }
+
+    // ── 共用前置与工具 ─────────────────────────────────────────────────────
+
+    /**
+     * cwd 前置断言（2026-10-04 立）。起因：在**盘符根目录**下用绝对 classpath 跑 selftest 时，
+     * {@code Files.walk(Path.of("src"))} 抛 NoSuchFileException，被 runAll 的唯一 catch 兜住 ⇒
+     * T21–T41 全部没跑，输出只有"22 通过, 2 失败"，**没有任何"本次只跑了 22 条"的信号**，
+     * 而崩溃前那 22 个 ✓ 与正常次长得一模一样。
+     * <p>现在：以 cwd 相对路径为真相源的哨兵（T19/T20/T30/T42/T43/T44）在入口**先断言目录存在且可读**，
+     * 不存在就记 FAIL（而不是抛异常中断、也不是 isDirectory 不满足就静默 continue）。
+     */
+    private static void cwdPreconditions() {
+        for (String d : new String[]{"src", "flows", "knowledge/tomato", "profiles"}) {
+            Path p = Path.of(d);
+            boolean ok = Files.isDirectory(p) && Files.isReadable(p);
+            check("T00 前置：cwd 相对路径可读 " + d + "/（cwd=" + Path.of("").toAbsolutePath() + "）", ok,
+                    ok ? null : "不存在或不可读 —— 自检必须以仓库根为 cwd 运行，否则后续哨兵会静默少跑");
+        }
+    }
+
+    /** 字符串 MD5（稳定、跨进程可比；用于源码表哈希/action 清单哈希/构建戳）。 */
+    private static String md5Of(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder h = new StringBuilder();
+            for (byte b : d) h.append(String.format("%02x", b));
+            return h.toString();
+        } catch (Exception e) {
+            return "md5-unavailable-" + s.length();
+        }
+    }
+
+    private static void requireFile(String rel, String what) {
+        Path p = Path.of(rel);
+        boolean ok = Files.isRegularFile(p) && Files.isReadable(p);
+        check(what + " 在位且可读（" + rel + "）", ok, ok ? null : "缺失：" + p.toAbsolutePath());
+    }
+
+    /** 配置外置哨兵共用的扫描：返回命中描述列表（空=干净）。 */
+    private static List<String> scanForbidden(Path dir, List<String> bad, String label) {
+        List<String> hits = new ArrayList<>();
+        if (!Files.isDirectory(dir)) { hits.add(label + " 目录不存在: " + dir.toAbsolutePath()); return hits; }
+        try (Stream<Path> w = Files.walk(dir)) {
+            w.filter(Files::isRegularFile).forEach(f -> {
+                try {
+                    String t = Files.readString(f, StandardCharsets.UTF_8);
+                    for (String b : bad) {
+                        if (t.contains(b)) { hits.add(label + " " + f + " 含[" + b + "]"); return; }
+                    }
+                } catch (Exception ignore) { }
+            });
+        } catch (Exception e) {
+            hits.add(label + " 扫描失败: " + e);
+        }
+        return hits;
+    }
+
+    // ── ffmpeg 就位实测（子进程唯一的允许项）──────────────────────────────
+    /** ffmpeg 路径由 build 脚本以 -Dprodline.ffmpeg 注入（src/ 内零盘符：T20 洁净哨兵）。 */
+    private static String ffmpegPath() {
+        return System.getProperty("prodline.ffmpeg", "ffmpeg");
+    }
+
+    /**
+     * ffmpeg 是否真的可用。**必须实测**，不能靠文件系统断言：
+     * 旧哨兵是 {@code !Files.isRegularFile(Path.of(ffmpeg)) && !"ffmpeg".equals(ffmpeg)} ——
+     * {@code Path.of("ffmpeg")} 是**相对 cwd 的路径**，不是 PATH 查找。仓库根只要恰好有个叫 ffmpeg
+     * 的文件，哨兵就放行，后面 T27–T32 会真起 ffmpeg 子进程。
+     * <p>现在改为 {@code Proc.run([ffmpeg, "-version"]).code() == 0} 才算就位（也顺带覆盖
+     * "ffmpeg 在 PATH 里"这唯一正确的缺省语义）。结果缓存，只探一次。
+     */
+    private static Boolean ffmpegOk = null;
+
+    private static boolean ffmpegAvailable() {
+        if (ffmpegOk == null) {
+            try {
+                ffmpegOk = prodline.util.Proc.run(List.of(ffmpegPath(), "-version"), null, null, 20).code() == 0;
+            } catch (Exception e) {
+                ffmpegOk = false;
+            }
+        }
+        return ffmpegOk;
+    }
+
+    /** 各 ffmpeg 用例的统一入口：不就位 → 记 FAIL 并返回 false（调用方直接 return，不静默跳过）。 */
+    private static boolean requireFfmpeg(String what) {
+        if (ffmpegAvailable()) return true;
+        check(what + ": ffmpeg 就位（实测 " + ffmpegPath() + " -version 退出 0）", false,
+                "实测不可用：" + ffmpegPath() + "（-Dprodline.ffmpeg 未指向可执行文件，且 PATH 里也没有）");
+        return false;
+    }
+
+    /** ffmpeg 路径由 build 脚本以 -Dprodline.ffmpeg 注入（src/ 内零盘符：T20 洁净哨兵）。 */
+    private static String systemFfmpeg() {
+        return ffmpegPath();
+    }
+
+    // ── T42 构建新鲜度（封"假绿①：旧 class 跑过自检"的重演）────────────────
+    /**
+     * 2026-10-04 实撞事故：build.cmd 因 LF 换行导致 javac 根本没执行，结尾自检拿**旧 class** 跑过、
+     * 退出码仍是 0，连骗三次（靠 javap 才发现新方法不在 class 里）。
+     * <p>本哨兵四条判据：
+     * <ol>
+     *   <li>构建戳在位（时间 + 源码表哈希 + 已知 action 清单哈希）；</li>
+     *   <li>每个 {@code src/**}{@code .java} 与它的 {@code .class} **逐对比 mtime**（class 必须 ≥ 自己的源码）；
+     *       —— 不拿"戳时间"当基准：戳由自检写出，跑自检那刻 class 早编好了，用戳时间会把新鲜构建误判成旧 class；</li>
+     *   <li>源码表哈希与戳一致（增/删/改名文件也会让哈希变，哪怕 mtime 侥幸没变）；</li>
+     *   <li><b>抽查一条"只有最新源码才有"的字符串能在 class 字节里搜到</b>（这次抓出旧 class 就靠这招）；
+     *       并且"改了源码没重编"时第 2 条必然红 —— 这就是"若你什么都没做，这条还成立吗？"的答案：不成立。</li>
+     * </ol>
+     * 戳由**自检自身**生成/更新（build.cmd/build.sh 不在本次写域，不能改它们）。
+     * 缺失/越界/抽查搜不到 → FAIL 并打印"你跑的是旧 class，先重建"。
+     */
+    private static void t42_buildFreshness() throws Exception {
+        String rebuild = "你跑的可能是旧 class：先重建（build.cmd / build.sh），确认 javac 退出码为 0。";
+        // ① 源码树定位（cwd 优先，其次 classpath 根的上级）
+        Path srcRoot = null;
+        for (Path c : new Path[]{Path.of("src"), codeRoot().resolve("src"), codeRoot().getParent() == null
+                ? null : codeRoot().getParent().resolve("src")}) {
+            if (c != null && Files.isDirectory(c)) { srcRoot = c.toAbsolutePath().normalize(); break; }
+        }
+        if (srcRoot == null) {
+            check("T42 构建新鲜度: 源码树可定位", false, "src/ 未找到，无法验证 class 是否新鲜。" + rebuild);
+            return;
+        }
+        // ② 戳文件：<你的 out>/build.stamp.json
+        Path stamp = codeRoot().resolve("build.stamp.json");
+        long stampMs;
+        String wantHash;
+        try {
+            if (Files.exists(stamp)) {
+                Map<String, Object> m = Json.parseObj(Files.readString(stamp, StandardCharsets.UTF_8));
+                stampMs = Json.longOr(m, "stampMs", 0L);
+                wantHash = Json.strOr(m, "sourcesHash", "");
+            } else {
+                stampMs = 0L; wantHash = "";
+            }
+        } catch (Exception e) {
+            stampMs = 0L; wantHash = "";
+        }
+        List<Path> sources = new ArrayList<>();
+        try (Stream<Path> w = Files.walk(srcRoot)) {
+            w.filter(f -> f.toString().endsWith(".java")).sorted().forEach(sources::add);
+        }
+        String haveHash = listHash(sources);
+        boolean stampOk = stampMs > 0 && haveHash.equals(wantHash);
+        String stampMsg = stampOk ? null
+                : "构建戳缺失/过期（" + stamp + "；stampMs=" + stampMs + " hash=" + haveHash + "≠" + wantHash + "）。";
+        // ③ 新鲜度判定：**逐源文件比 mtime**（class 必须 ≥ 它自己的源码）。
+        //    为什么不是"class ≥ 构建戳时间"：戳是自检自己写的，跑自检那一刻 class 早就编好了，
+        //    拿"戳时间"当基准会把一份完全新鲜的构建误判成旧 class（本次实测踩到，40 个 class 全报旧）。
+        //    只要每次改名/改内容都让源码比 class 新，下一次运行就必然红 —— 这才是"旧 class"的真判据。
+        List<String> stale = new ArrayList<>();
+        try {
+            for (Path s : sources) {
+                Path cls = classFor(s, srcRoot);
+                if (cls == null) { stale.add("缺 class: " + srcRoot.relativize(s)); continue; }
+                if (Files.getLastModifiedTime(cls).toMillis() < Files.getLastModifiedTime(s).toMillis()) {
+                    stale.add("class 比源码旧: " + srcRoot.relativize(s) + " → " + classRootRel(cls));
+                }
+            }
+        } catch (Exception e) {
+            stale.add("mtime 检查异常: " + e);
+        }
+        // ④ 抽查字符串：本类的 MARK 常量只可能存在于"本次编译出来"的 SelfTest.class 里。
+        //    直接在 classpath 根下递归找同名 class，避免自己拼路径拼歪（相对/绝对混用会抛 Path 类型错）。
+        boolean markFound = false;
+        Path selfCls = findClass(codeRoot(), "SelfTest.class");
+        try {
+            if (selfCls == null) throw new java.io.FileNotFoundException("classpath 根下找不到 SelfTest.class");
+            byte[] b = Files.readAllBytes(selfCls);
+            markFound = new String(b, StandardCharsets.ISO_8859_1).contains(BUILD_MARK);
+        } catch (Exception e) {
+            stale.add("抽查字符串读 class 失败: " + e);
+        }
+        boolean fresh = stampOk && stale.isEmpty() && markFound;
+        if (!stampOk && stale.isEmpty() && markFound && canWrite(codeRoot())) {
+            // 没有戳（或戳过期）但"逐对 mtime 无越界 + 抽查字符串命中" ⇒ class 与源码一致 → 生成/更新戳。
+            // （build.cmd/build.sh 不在本次写域内，故戳由自检自身维护；第一次跑出一条 ✓，
+            //   从第二次起按 mtime 判定，这时"改了源码没重编"才会真正变红。）
+            try {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("_note", "由 prodline selftest 维护：构建戳缺失/源码表变化时自动更新。"
+                        + "为什么不是 build 脚本写：build.cmd/build.sh 不在自检的写域内。");
+                m.put("stampMs", System.currentTimeMillis());
+                m.put("sourcesHash", haveHash);
+                m.put("sources", sources.size());
+                m.put("knownActionsHash", knownActionsHash());
+                Files.writeString(stamp, Json.write(m) + "\n", StandardCharsets.UTF_8);
+                check("T42 构建新鲜度: 首次生成构建戳（" + stamp + "），此后按 mtime + 抽查字符串判定", true, null);
+                return;
+            } catch (Exception e) {
+                stale.add("写戳失败: " + e);
+            }
+        }
+        check("T42 构建新鲜度: 戳在位（源码表哈希一致）且 每个 class 都不比自己的源码旧 且 抽查字符串命中", fresh,
+                fresh ? null : stampMsg + " 越界=" + stale + " 抽查命中=" + markFound + "。" + rebuild);
+    }
+
+    /**
+     * 抽查字符串：**每次改本文件都必须改这个值**（它是"最新源码已进 class"的证据）。
+     * 判定方式：把 SelfTest.class 的字节按 ISO-8859-1 解成字符串后做 contains——
+     * class 常量池里的 Modified-UTF8 对 ASCII 与本串一致，故可直接搜到。
+     */
+    private static final String BUILD_MARK = "fresh-mark-20261004-fix-batch-1";
+
+    private static Path codeRoot() {
+        try {
+            Path code = Path.of(SelfTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            return Files.isDirectory(code) ? code : code.getParent();
+        } catch (Exception e) {
+            return Path.of("out");
+        }
+    }
+
+    /** class 相对 classpath 根的显示名（只用于打印，失败也不影响判定）。 */
+    private static String classRootRel(Path cls) {
+        try {
+            return codeRoot().toAbsolutePath().normalize().relativize(cls.toAbsolutePath().normalize()).toString();
+        } catch (Exception e) {
+            return cls.toString();
+        }
+    }
+
+    private static boolean canWrite(Path dir) {
+        try { return Files.isWritable(dir); } catch (Exception e) { return false; }
+    }
+
+    // ── T43 编排死链哨兵（封 flow 里"等一个永远不会发生的事件"）──────────────
+    /**
+     * 2026-10-04 实锤：{@code drama-episode.v1} 的 audio 阶段 {@code waits:["gate.g1.recorded"]}，
+     * 而全仓**没有任何 stage 声明过 emits**（实测 4 条流 emits=0）⇒ 该事件永远没人发，audio 永不唤醒，
+     * 挂到 await 超时；而超时**不抛异常、不改 outcome**（WorkflowEngine.await 只打印"卡在哪"），
+     * 最终成片缺混音却全程不见红灯。lint 的 R1–R6 查不出这种"事件没人发"的死链——本哨兵专治它。
+     * <p>判据：对每条流、每个 stage 的每个 waits 元素——
+     * <ul>
+     *   <li>以 {@code stage.} 开头 ⇒ 拆掉 {@code .done}/{@code .failed} 后缀后，被等的 stage 必须存在；</li>
+     *   <li>否则 ⇒ 必须有**某条 stage 在 emits 里声明过它**（自定义事件）。</li>
+     * </ul>
+     * 另断言每条流的 {@code required ⊆ stages}。
+     */
+    @SuppressWarnings("unchecked")
+    private static void t43_flowDeadLinkSentinel() {
+        Path dir = prodline.workflow.StandardFlows.dir();
+        var flows = prodline.workflow.StandardFlows.all(dir);
+        if (flows.isEmpty()) {
+            check("T43 编排死链: flows/ 可被发现", false, "标准流目录为空或不可读: " + dir.toAbsolutePath());
+            return;
+        }
+        List<String> issues = new ArrayList<>();
+        int nWaits = 0;
+        for (var t : flows) {
+            Set<String> ids = new LinkedHashSet<>();
+            Set<String> emitted = new LinkedHashSet<>();
+            for (Object o : t.stages()) {
+                Map<String, Object> m = (Map<String, Object>) o;
+                ids.add(Json.str(m, "id"));
+                for (Object e : Json.arrOr(m, "emits")) emitted.add(String.valueOf(e));
+            }
+            for (String r : t.required()) {
+                if (!ids.contains(r)) issues.add(t.name() + ": R1 缺必经阶段 " + r);
+            }
+            for (Object o : t.stages()) {
+                Map<String, Object> m = (Map<String, Object>) o;
+                String sid = Json.str(m, "id");
+                for (Object w0 : Json.arrOr(m, "waits")) {
+                    String w = String.valueOf(w0);
+                    nWaits++;
+                    if (w.startsWith("stage.")) {
+                        String ref = w.substring("stage.".length());
+                        for (String suf : new String[]{".done", ".failed"}) {
+                            if (ref.endsWith(suf)) { ref = ref.substring(0, ref.length() - suf.length()); break; }
+                        }
+                        if (!ids.contains(ref)) {
+                            issues.add(t.name() + "/" + sid + ": waits 引用了不存在的 stage → " + w);
+                        }
+                    } else if (!emitted.contains(w)) {
+                        issues.add(t.name() + "/" + sid + ": 等的事件没有任何 stage 声明 emits → " + w);
+                    }
+                }
+            }
+        }
+        check("T43 编排死链: " + flows.size() + " 条流 / " + nWaits + " 个 waits 全部可被唤醒（stage 存在 或 有人 emits）",
+                issues.isEmpty(), issues.isEmpty() ? null : String.join("; ", issues));
+    }
+
+    // ── T44 每条标准流都必须过完整 lint + resolve（action 集合从真实注册表装配）──
+    /**
+     * 起因：lint 的 R6（未注册 action）过去只在运行时由 {@code flow.lint} 阶段补验，
+     * 静态无人查——一条流写了拼错的 action 也能长期躺在资产里。本哨兵把所有模板都跑一遍：
+     * <ul>
+     *   <li>{@code lint(tpl, null, 真实注册 action 集合, Set.of())} 必须 PASS（含 R6）；</li>
+     *   <li>{@code resolve(tpl, 全键填值)} 必须 PASS（@paths 绑定键能扫全、齐备即通过）；</li>
+     *   <li>顺带机械检查：flows 的 {@code @paths.*} 键名不得含中文/非 ASCII
+     *       （封"项目内容（具体角色名）进系统侧资产"那类问题——T20 黑名单只有 5 个固定项目名、
+     *       T30 只查方言词，角色名能合法躺在系统资产里而哨兵全绿）。</li>
+     * </ul>
+     * action 集合**从 Main.capabilities 实地装配取**，不手抄。
+     */
+    @SuppressWarnings("unchecked")
+    private static void t44_standardFlowLintAll() {
+        Path dir = prodline.workflow.StandardFlows.dir();
+        var flows = prodline.workflow.StandardFlows.all(dir);
+        if (flows.isEmpty()) {
+            check("T44 全流 lint: flows/ 可被发现", false, "标准流目录为空或不可读: " + dir.toAbsolutePath());
+            return;
+        }
+        Set<String> known = new LinkedHashSet<>();
+        List<Capability> caps;
+        try {
+            // 走 Main 的**唯一真相源** capability 清单。它是包级可见（Main.capabilities），
+            // 自检在另一个包 ⇒ 用反射取；取不到就**不装懂**（下方断言会红），绝不手抄一份假的注册表。
+            java.lang.reflect.Method m = Class.forName("prodline.Main")
+                    .getDeclaredMethod("capabilities", prodline.workflow.Ledger.class);
+            m.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<Capability> got = (List<Capability>) m.invoke(null, new Ledger(Path.of("_t44_noio")));
+            caps = got;
+        } catch (Throwable t) {
+            check("T44 全流 lint: 能取到 Main 的真实 action 清单（反射）", false, String.valueOf(t));
+            return;
+        }
+        check("T44 全流 lint: 能取到 Main 的真实 action 清单（反射，共 " + caps.size() + " 个能力）",
+                !caps.isEmpty(), caps.isEmpty() ? "capabilities() 返回空" : null);
+        EventBus bus = new EventBus();
+        try {
+            CapabilityContext ctx = new CapabilityContext(io.cordis4j.core.Contexts.create(), bus,
+                    Map.of(), Path.of("."));
+            CapabilityLoader.install(caps, ctx);
+            known.addAll(ctx.actions().keySet());
+        } catch (Exception e) {
+            check("T44 全流 lint: 真实 action 注册表可装配", false, prodline.util.Proc.stack(e));
+            bus.close();
+            return;
+        } finally {
+            bus.close();
+        }
+        List<String> issues = new ArrayList<>();
+        for (var t : flows) {
+            var lr = prodline.workflow.StandardFlows.lint(t, null, known, Set.of());
+            if (!Capability.ActionResult.PASS.equals(lr.status())) {
+                issues.add(t.name() + "/" + t.version() + " lint=" + lr.status() + " " + lr.data().get("issues"));
+            }
+            List<String> keys = prodline.workflow.StandardFlows.referencedPathKeys(t.stages());
+            Map<String, Object> full = new LinkedHashMap<>();
+            for (String k : keys) full.put(k, "v");
+            var rr = prodline.workflow.StandardFlows.resolve(t, full);
+            if (!Capability.ActionResult.PASS.equals(rr.status())) {
+                issues.add(t.name() + "/" + t.version() + " resolve=" + rr.status() + " " + rr.data().get("missingPaths"));
+            }
+        }
+        check("T44 全流 lint: " + flows.size() + " 条模板过 R1–R6（action 集合取自 " + known.size() + " 个真实注册项）"
+                + " 且 resolve 全键 PASS", issues.isEmpty(), issues.isEmpty() ? null : String.join("; ", issues));
+
+        // 备注不算引用：说明字段里的 `@paths.x` 会被收集器当真引用。**只要它在同一 stage 的 args 里已经绑定了**
+        // 就无害（同一份绑定，不新增要求）；而"只出现在备注里、args 里没有"的占位符会让每个 profile 凭空多要
+        // 一个绑定键（2026-10-04 实测：voice 流的 _note 写 "@paths.lipsyncMergedDir" ⇒ 该流必需键 +1）。
+        // 后者必须转义成 `@@paths.x`（一条 @ 是转义标记）。本判据把这种"备注凭空加键"当场变红。
+        List<String> noteOnly = new ArrayList<>();
+        List<String> docFields = List.of("_note", "_note_lipsync", "_deprecated", "title");
+        java.util.regex.Pattern bare = Pattern.compile("(?<!@)@paths\\.[A-Za-z0-9_]*");
+        for (var t : flows) {
+            for (Object o : t.stages()) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> st = (Map<String, Object>) o;
+                Set<String> bound = new LinkedHashSet<>(prodline.workflow.StandardFlows.referencedPathKeys(
+                        List.of(st.get("args") == null ? Map.of() : st.get("args"))));
+                for (String f : docFields) {
+                    Object v = st.get(f);
+                    if (v == null) continue;
+                    var m = bare.matcher(String.valueOf(v));
+                    while (m.find()) {
+                        String key = m.group().substring("@paths.".length());
+                        if (bound.contains(key)) continue;      // 同一 stage 的 args 已绑定 ⇒ 不新增要求
+                        noteOnly.add(t.name() + "/" + st.get("id") + " 的 " + f + " 里有裸占位符 " + m.group()
+                                + "（args 里没绑 ⇒ 每个 profile 都会凭空多要这个键；要写就转义成 @@）");
+                    }
+                }
+            }
+            String head;
+            try { head = Files.readString(t.file(), StandardCharsets.UTF_8); }
+            catch (Exception e) { noteOnly.add(t.name() + ": 读文件失败 " + e); continue; }
+            Set<String> flowBound = new LinkedHashSet<>(prodline.workflow.StandardFlows.referencedPathKeys(t.stages()));
+            for (String f : docFields) {
+                int at = head.indexOf('"' + f + '"');
+                if (at < 0) continue;
+                int end = head.indexOf('\n', at);
+                String seg = head.substring(at, end < 0 ? head.length() : end);
+                var m = bare.matcher(seg);
+                while (m.find()) {
+                    String key = m.group().substring("@paths.".length());
+                    if (flowBound.contains(key)) continue;
+                    noteOnly.add(t.name() + " 的 " + f + " 里有裸占位符 " + m.group()
+                            + "（全流没绑 ⇒ 凭空多要一个键；要写就转义成 @@）");
+                }
+            }
+        }
+        check("T44 flows 的说明字段不得引入绑定要求（备注里的占位符必须转义 @@）",
+                noteOnly.isEmpty(), noteOnly.isEmpty() ? null : String.join("; ", noteOnly));
+
+        List<String> badKeys = new ArrayList<>();
+        for (var t : flows) {
+            for (String k : prodline.workflow.StandardFlows.referencedPathKeys(t.stages())) {
+                if (!k.matches("[A-Za-z0-9_]+")) badKeys.add(t.name() + ": @paths." + k);
+            }
+        }
+        // 键名规则本身只吃 ASCII（WorkflowEngine.isKeyChar 白名单），故"@paths.角色A"会**静默截断**成
+        // "@paths." 之后就被当成分隔符 —— 光看收集到的键名是抓不到项目内容的。
+        // 所以再机械扫一遍：`@paths.` 之后**紧跟**的字符若为非 ASCII，就是"项目内容（角色名）进了系统资产"。
+        for (var t : flows) {
+            String s;
+            try { s = Files.readString(t.file(), StandardCharsets.UTF_8); }
+            catch (Exception e) { badKeys.add(t.name() + ": 读文件失败 " + e); continue; }
+            int i = 0;
+            while ((i = s.indexOf("@paths.", i)) >= 0) {
+                int j = i + "@paths.".length();
+                if (j < s.length() && s.charAt(j) > 127) {
+                    badKeys.add(t.name() + ": @paths. 后紧跟非 ASCII 字符 '" + s.charAt(j) + "'（项目内容不得进系统资产）");
+                    break;
+                }
+                i = j;
+            }
+        }
+        check("T44 flows 的 @paths 键名/邻接字符不得含中文或非 ASCII（封项目内容进系统资产）",
+                badKeys.isEmpty(), badKeys.isEmpty() ? null : String.join("; ", badKeys));
+    }
+
+    private static Path classFor(Path java, Path srcRoot) {
+        try {
+            Path rel = srcRoot.toAbsolutePath().normalize().relativize(java.toAbsolutePath().normalize());
+            String r = rel.toString().replace('\\', '/');
+            if (r.endsWith(".java")) r = r.substring(0, r.length() - 5) + ".class";
+            return findClass(codeRoot(), r);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 在 classpath 根下按相对路径找 class；精确路径不在就退化为"同名 class"（内部类 X$1.class 也算命中）。 */
+    private static Path findClass(Path root, String rel) {
+        Path direct = root.resolve(rel);
+        if (Files.isRegularFile(direct)) return direct;
+        Path parent = direct.getParent();
+        String base = direct.getFileName() == null ? "" : direct.getFileName().toString();
+        if (parent != null && Files.isDirectory(parent) && base.endsWith(".class")) {
+            String stem = base.substring(0, base.length() - 6);
+            try (Stream<Path> ls = Files.list(parent)) {
+                var hit = ls.filter(p -> {
+                    String n = p.getFileName().toString();
+                    return n.equals(base) || (n.startsWith(stem + "$") && n.endsWith(".class"));
+                }).findFirst();
+                if (hit.isPresent()) return hit.get();
+            } catch (Exception ignore) { }
+        }
+        // 退路：递归找同名 class（编译输出目录结构可能与源码目录不完全一致）
+        try (Stream<Path> w = Files.walk(root)) {
+            var hit = w.filter(p -> p.getFileName().toString().equals(base)).findFirst();
+            if (hit.isPresent()) return hit.get();
+        } catch (Exception ignore) { }
+        return null;
+    }
+
+    private static String listHash(List<Path> files) {
+        StringBuilder sb = new StringBuilder();
+        for (Path f : files) sb.append(f.getFileName()).append('|').append(f.toAbsolutePath()).append('\n');
+        return md5Of(sb.toString());
+    }
+
+    /** 已注册 action 清单的哈希：加/删能力却忘了重建时，这里也会不一致（第二次兜底）。 */
+    private static String knownActionsHash() {
+        try {
+            java.lang.reflect.Method m = Class.forName("prodline.Main")
+                    .getDeclaredMethod("capabilities", prodline.workflow.Ledger.class);
+            m.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<Capability> caps = (List<Capability>) m.invoke(null, new Ledger(Path.of("_t42_noio")));
+            EventBus bus = new EventBus();
+            try {
+                CapabilityContext ctx = new CapabilityContext(io.cordis4j.core.Contexts.create(), bus,
+                        Map.of(), Path.of("."));
+                CapabilityLoader.install(caps, ctx);
+                List<String> acts = new ArrayList<>(ctx.actions().keySet());
+                java.util.Collections.sort(acts);
+                return md5Of(String.join("\n", acts));
+            } finally {
+                bus.close();
+            }
+        } catch (Throwable t) {
+            return "actions-hash-failed:" + t;
         }
     }
 }

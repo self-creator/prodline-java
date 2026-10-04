@@ -20,14 +20,20 @@ import java.util.Map;
  *   ① 锚点齐备：chars 非空且每个值非空（防"只有名字没有锚点"→ 旧脸/路人脸）
  *   ② 每镜 visual 非空、frames>0（空镜头进了 gen 就是白烧一张卡）
  *   ③ 协议 v2：visualBasis（视觉依据）逐镜非空（requireVisualBasis，默认 true）
- *   ④ 素材实存：每个角色 → 角色卡/<名>.png|.jpg 实存；scenes 声明的每个 src → 场景库文件名含该 src
+ *   ④ 素材实存：每个角色 → 角色卡/<名>.png|.jpg|.jpeg|.webp **普通文件**实存；
+ *      scenes 声明的每个 src → 场景库文件名含该 src（归一化后按 ID 边界比）。
  *      （素材缺失在 gen 前拦，而不是出了 16 镜才发现"路人脸"）
+ *      三态：目录未配置/读不了 → FAIL（缺配置不是"已核验"；读不了更不是"缺图"）；
+ *      分镜未声明 scenes → 记 N/A，不假装核过。
  * 全零正则（本机 JDK 正则不可信，见 README）；素材实存检查即 G3 素材版本戳的"前移半"。
  */
 public final class StoryboardGate {
 
     public static Capability.ActionResult check(Map<String, Object> args) {
-        String sbPath = Json.str(args, "storyboard");
+        String sbPath = Json.strOr(args, "storyboard", null);
+        if (sbPath == null || sbPath.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 storyboard"));
+        }
         boolean requireBasis = Json.boolOr(args, "requireVisualBasis", true);
         long framesDefault = Json.longOr(args, "framesDefault", 96);
         Map<String, Object> out = new LinkedHashMap<>();
@@ -71,31 +77,60 @@ public final class StoryboardGate {
         }
 
         // ④ 素材实存（角色卡 / 场景库）
+        // 三态不许塌缩：有（核验过）/ 没有（判据不适用，显式写出）/ 查不了（缺配置或读不了 → FAIL）。
+        // 旧实现把"没配目录"整块跳过仍报 PASS，读者会以为"素材实存"这条核心判据已经验过；
+        // 与同文件"戳不可读 → FAIL"（见文件末尾 md5 的 B9 注释）标准也不一致。
         String charsDir = Json.strOr(args, "charsDir", null);
         String scenesDir = Json.strOr(args, "scenesDir", null);
-        if (charsDir != null && !chars.isEmpty()) {
+        if (charsDir == null || charsDir.isBlank()) {
+            errors.add("charsDir 未配置：角色卡实存判据无法执行（缺配置 ≠ 已核验；这是 G0 四条核心判据之一）");
+        } else if (!chars.isEmpty()) {
             Path cd = Path.of(charsDir);
             if (!Files.isDirectory(cd)) {
                 errors.add("charsDir 不存在: " + charsDir);
             } else {
-                for (String name : chars.keySet()) {
-                    if (!hasAsset(cd, name)) errors.add("角色卡缺图: " + name + "（" + charsDir + "）");
+                List<Path> files = null;
+                try {
+                    files = listFiles(cd);
+                } catch (Exception e) {
+                    // 目录读不了 ≠ 缺图：说成"缺图"是把"判不定"当"客观缺失"，会诱发无谓重出素材
+                    errors.add("charsDir 不可读，角色卡是否齐备**无法判定**（查不了，不是缺图）: " + charsDir + " — " + e);
+                }
+                if (files != null) {
+                    for (String name : chars.keySet()) {
+                        if (!hasAsset(files, name)) errors.add("角色卡缺图: " + name + "（" + charsDir + "）");
+                    }
                 }
             }
         }
         List<String> scenes = new ArrayList<>();
         for (Object o : Json.arrOr(sb, "scenes")) scenes.add(String.valueOf(o));
-        String scenesDirStr = scenesDir;
-        if (scenesDirStr != null && !scenes.isEmpty()) {
-            Path sd = Path.of(scenesDirStr);
+        if (scenes.isEmpty()) {
+            out.put("sceneCheck", "N/A（分镜未声明 scenes：无场景图可核，不等于「已核验」）");
+        } else if (scenesDir == null || scenesDir.isBlank()) {
+            errors.add("scenesDir 未配置：场景库实存判据无法执行（分镜已声明 " + scenes.size() + " 个场景）");
+        } else {
+            Path sd = Path.of(scenesDir);
             if (!Files.isDirectory(sd)) {
-                errors.add("scenesDir 不存在: " + scenesDirStr);
+                errors.add("scenesDir 不存在: " + scenesDir);
             } else {
-                for (String src : scenes) {
-                    if (!sceneAssetExists(sd, src)) errors.add("场景库缺图: " + src + "（文件名需含该场景ID）");
+                List<Path> files = null;
+                try {
+                    files = listFiles(sd);
+                } catch (Exception e) {
+                    errors.add("scenesDir 不可读，场景图是否齐备**无法判定**（查不了，不是缺图）: " + scenesDir + " — " + e);
+                }
+                if (files != null) {
+                    for (String src : scenes) {
+                        if (!sceneAssetExists(files, src)) errors.add("场景库缺图: " + src + "（文件名需含该场景ID）");
+                    }
                 }
             }
         }
+        out.put("charsAssetCheck", chars.isEmpty() ? "N/A（分镜未声明 chars）"
+                : (charsDir == null || charsDir.isBlank() ? "UNVERIFIED（charsDir 未配置）" : "checked"));
+        out.put("sceneAssetCheck", scenes.isEmpty() ? "N/A（未声明 scenes）"
+                : (scenesDir == null || scenesDir.isBlank() ? "UNVERIFIED（scenesDir 未配置）" : "checked"));
 
         out.put("shots", i);
         out.put("chars", chars.size());
@@ -115,40 +150,103 @@ public final class StoryboardGate {
         return Capability.ActionResult.pass(out);
     }
 
-    private static boolean hasAsset(Path dir, String name) {
+    /** 列目录里的普通文件。IOException 交给调用方转成"查不了"，绝不在这里吞成"缺图"。 */
+    private static List<Path> listFiles(Path dir) throws java.io.IOException {
+        List<Path> out = new ArrayList<>();
         try (DirectoryStream<Path> ls = Files.newDirectoryStream(dir)) {
-            for (Path p : ls) {
-                String n = p.getFileName().toString();
-                String base = n.contains(".") ? n.substring(0, n.lastIndexOf('.')) : n;
-                if (base.equals(name)) return true;
-            }
-        } catch (Exception ignore) { }
+            for (Path p : ls) if (Files.isRegularFile(p)) out.add(p);
+        }
+        return out;
+    }
+
+    /** 角色卡图片后缀白名单（定妆图才是素材；'.txt' 同名文件、同名**目录**都不算）。 */
+    private static final String[] IMG_EXT = {".png", ".jpg", ".jpeg", ".webp"};
+
+    /**
+     * 角色卡是否实存。
+     * <p>必须是**普通文件** + 图片后缀：旧实现只比"词干 == name"，于是 {@code 角色库/<角色>/}
+     * 这种同名**目录**就能满足"角色卡缺图"判据——而项目的角色库恰是这种结构，
+     * 一旦 charsDir 指到角色库，每个角色都有同名子目录 → 判据全过而一张定妆图都没有。
+     */
+    private static boolean hasAsset(List<Path> files, String name) {
+        for (Path p : files) {
+            String n = p.getFileName().toString();
+            int dot = n.lastIndexOf('.');
+            if (dot <= 0) continue;
+            String ext = n.substring(dot).toLowerCase(java.util.Locale.ROOT);
+            boolean img = false;
+            for (String e : IMG_EXT) if (e.equals(ext)) { img = true; break; }
+            if (!img) continue;
+            if (n.substring(0, dot).equals(name)) return true;
+        }
         return false;
     }
 
-    private static boolean sceneAssetExists(Path dir, String src) {
-        // 边界匹配（V1 复检 DeepSeek：contains 会把 src=1 匹配到 场景10）——
-        // 规则：去掉扩展名后 整名等于 src，或 src 以「非字母数字字符为界」出现在文件名里
-        try (DirectoryStream<Path> ls = Files.newDirectoryStream(dir)) {
-            for (Path p : ls) {
-                String n = p.getFileName().toString();
-                String base = n.contains(".") && !n.startsWith(".") ? n.substring(0, n.lastIndexOf('.')) : n;
-                if (base.equals(src)) return true;
-                int i = base.indexOf(src);
-                while (i >= 0) {
-                    boolean leftOk = i == 0 || !isWordChar(base.charAt(i - 1));
-                    int end = i + src.length();
-                    boolean rightOk = end >= base.length() || !isWordChar(base.charAt(end));
-                    if (leftOk && rightOk) return true;
-                    i = base.indexOf(src, i + 1);
-                }
+    /** 场景库是否有该 src 的图（文件词干整体等于，或 src 以 ID 边界出现在词干里）。 */
+    private static boolean sceneAssetExists(List<Path> files, String src) {
+        // 归一化双侧（全角→半角、转小写、数字词元去前导零）后再按 ID 边界比：
+        //   · 旧实现用 Character.isLetterOrDigit 当"词字符"，CJK 也算 → src="饺子馆" 撞上
+        //     文件 "01-饺子馆内景.png" 时右边界落在 '内' → 判不匹配 → 误报"场景库缺图"；
+        //     现在边界只认 ASCII 字母数字（场景 ID 是 ASCII 词元，中文是分隔/描述）。
+        //   · 大小写、全角数字、前导零（SC-01 vs SC-1）一并抹平，避免同一素材两种写法互不匹配。
+        String ns = stripLeadingZeros(normId(src));
+        if (ns.isEmpty()) return false;
+        for (Path p : files) {
+            String n = p.getFileName().toString();
+            String base = n.contains(".") && !n.startsWith(".")
+                    ? n.substring(0, n.lastIndexOf('.')) : n;
+            String nb = stripLeadingZeros(normId(base));
+            if (nb.equals(ns)) return true;
+            int i = nb.indexOf(ns);
+            while (i >= 0) {
+                boolean leftOk = i == 0 || !isIdChar(nb.charAt(i - 1));
+                int end = i + ns.length();
+                boolean rightOk = end >= nb.length() || !isIdChar(nb.charAt(end));
+                if (leftOk && rightOk) return true;
+                i = nb.indexOf(ns, i + 1);
             }
-        } catch (Exception ignore) { }
+        }
         return false;
     }
 
-    private static boolean isWordChar(char c) {
-        return Character.isLetterOrDigit(c); // '_' 与 '-' 同为分隔符（命名约定），不构成 ID 边界内的字符
+    /** ID 边界字符：只认 ASCII 字母数字（'_' '-' 与中文都当分隔符）。 */
+    private static boolean isIdChar(char c) {
+        return c < 0x80 && Character.isLetterOrDigit(c);
+    }
+
+    /** 归一化：全角数字/字母 → 半角，统一小写。 */
+    static String normId(String s) {
+        StringBuilder b = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '０' && c <= '９') c = (char) (c - '０' + '0');
+            else if (c >= 'Ａ' && c <= 'Ｚ') c = (char) (c - 'Ａ' + 'a');
+            else if (c >= 'ａ' && c <= 'ｚ') c = (char) (c - 'ａ' + 'a');
+            else c = Character.toLowerCase(c);
+            b.append(c);
+        }
+        return b.toString();
+    }
+
+    /** 数字词元去前导零（'01-x' → '1-x'；两侧同款才保证 SC-01 与 SC-1 等价）。 */
+    static String stripLeadingZeros(String s) {
+        StringBuilder b = new StringBuilder(s.length());
+        int i = 0;
+        while (i < s.length()) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9' && (i == 0 || !isIdChar(s.charAt(i - 1)))) {
+                int j = i;
+                while (j < s.length() && s.charAt(j) >= '0' && s.charAt(j) <= '9') j++;
+                int k = i;
+                while (k < j - 1 && s.charAt(k) == '0') k++;
+                b.append(s, k, j);
+                i = j;
+                continue;
+            }
+            b.append(c);
+            i++;
+        }
+        return b.toString();
     }
 
     /** 失败返回 null（不是 "unreadable" 之类的占位串）——占位串会让调用方误读成"已验收"。 */
