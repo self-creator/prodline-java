@@ -137,7 +137,7 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 不在任何 agent 进程树里：
 
 1. 一次性安装（唯一需要人的动作）：双击 `install-watch-task.cmd`——装 `PRODLINE_Watch` 任务（每 10 分钟）并立即触发；卸载用 `uninstall-watch-task.cmd`；
-2. 挂任务/改任务：往 `watch-plan.txt` 追加一行 profile **绝对路径**（agent 可直接写）→ 哨兵 10 分钟内自取，全程无按钮；
+2. 挂任务/改任务：往 `watch-plan.local.txt` 追加一行 profile **绝对路径**（agent 可直接写；该文件是运行时挂单，git-ignored 不入库，协议仓库保持零盘符/零项目名）→ 哨兵 10 分钟内自取，全程无按钮。首次使用从模板 `watch-plan.txt` 复制一份即可；local 文件不存在 = 空工单，哨兵秒退（安全缺省）；
 3. 语义：`watch --ensure --plan` 是**短命哨兵**——扫工单，有「未完成 run 且锁空闲」才拉起 `run --continue` 陪跑，处理完即退出；**没任务秒退，绝不空转常驻**；锁是 OS 级文件锁（进程死自动释放），实例在跑绝不叠加；
 4. 红灯（FAILED）哨兵不自动重跑——修输入是人工领域，自动重跑=白烧 GPU；崩溃/断电/被杀 → 10 分钟内自动从断点接上（PASS 阶段不重出）；
 5. 自查托管是否生效：哨兵 java 进程的祖先链必须追到 `svchost.exe (Task Scheduler)`；日志在 `watch-task.log`。

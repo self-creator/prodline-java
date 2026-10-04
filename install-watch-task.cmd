@@ -5,7 +5,7 @@ rem  Host = Task Scheduler service (svchost), NOT the agent
 rem  process tree -- so it survives closing WorkBuddy / the
 rem  sandbox session. This is the ONLY one-time manual step;
 rem  afterwards the whole lifecycle is automatic:
-rem    - append absolute profile paths to watch-plan.txt
+rem    - append absolute profile paths to watch-plan.local.txt
 rem      (agent can do it) -> sentinel picks them up within 10 min
 rem    - no unfinished run -> sentinel exits at once (no idle process)
 rem  ASCII only + CRLF (cmd.exe parses both strictly).
@@ -19,7 +19,7 @@ if errorlevel 1 (
 )
 schtasks /run /tn PRODLINE_Watch
 echo [install] OK - task PRODLINE_Watch created (every 10 min) and triggered once.
-echo [install] task list : %ROOT%\watch-plan.txt   one absolute profile path per line
+echo [install] task list : %ROOT%\watch-plan.local.txt   one absolute profile path per line
 echo [install] log       : %ROOT%\watch-task.log
 echo [install] verify    : the sentinel java process ancestry must trace to svchost ^(Task Scheduler^)
 endlocal

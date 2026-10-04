@@ -5,3 +5,4 @@ runs/
 tmpdbg*/
 _cc_*.log
 watch-task.log
+watch-plan.local.txt

@@ -1,4 +1,4 @@
-# prodline watch sentinel - task list. One ABSOLUTE profile path per line.
+# prodline watch sentinel - task list TEMPLATE. One ABSOLUTE profile path per line.
 # Lines starting with # are comments; empty lines are skipped.
 # The sentinel (every 10 min) looks for an unfinished run of the SAME
 # config (profileSha) and resumes it. No unfinished run -> nothing happens.
@@ -6,3 +6,8 @@
 # working dir is this repository root).
 # Example (remove the leading # to arm):
 #   D:/project/code/prodline-java/profiles/example-h3native.json
+#
+# NOTE (2026-10-04): the sentinel reads watch-plan.local.txt at runtime --
+# that file holds the REAL armed jobs and is git-ignored (runtime data must
+# not pollute this versioned template). Copy this file to watch-plan.local.txt
+# to start using it.

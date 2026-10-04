@@ -790,11 +790,12 @@ public final class Main {
      * <p>两种形态（2026-10-04 全自动托管定稿）：
      * <ul>
      *   <li><b>陪跑</b> {@code watch --profile X}：前台陪一个 run 到终态（手工/交互用）；</li>
-     *   <li><b>哨兵</b> {@code watch --ensure --plan watch-plan.txt}：短命进程——扫工单里每个
+     *   <li><b>哨兵</b> {@code watch --ensure --plan watch-plan.local.txt}：短命进程——扫工单里每个
      *       profile 的未完成 run：有且锁空闲才拉起，处理完即退出。配合 Windows 计划任务每 10 分钟
      *       触发一次 → 宿主 svchost(Task Scheduler)，独立于 agent 沙箱进程树（Job 对象管不着，
      *       关掉会话照跑）；没任务时秒退（自动销毁，绝不空转常驻）。挂新任务 = 改 plan 文件即可，
-     *       哨兵下轮自取——全程无人工按钮。</li>
+     *       哨兵下轮自取——全程无人工按钮。plan 文件用 {@code watch-plan.local.txt}（运行时挂单，
+     *       git-ignored）：模板与运行时数据分离，挂单里的盘符/项目名不得污染版本化模板。</li>
      * </ul>
      * 红灯（FAILED）哨兵不自动重跑：红灯=修输入的人工领域，自动重跑=白烧 GPU（与
      * {@link RunRegistry#watchDecision} rc=1「转人工」同一哲学）。
