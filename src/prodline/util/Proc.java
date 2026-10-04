@@ -94,15 +94,22 @@ public final class Proc {
         String[] parts = s.substring(a, e).trim().split(":");
         if (parts.length != 3) return -1;
         try {
+            // ⚠ 2026-10-04 修：分钟漏乘 60（00:01:15.97 被算成 16.97s）。
+            // 影响面极大：G3 音画对齐门禁、subtitle 对齐守卫、voice.mix 实测都读这个值——
+            // 成片 75.97s 曾被判成 16.97s，等于门禁一直在拿错数做判定。
             return Integer.parseInt(parts[0].trim()) * 3600
-                    + Integer.parseInt(parts[1].trim())
+                    + Integer.parseInt(parts[1].trim()) * 60
                     + Double.parseDouble(parts[2].trim());
         } catch (Exception x) {
             return -1;
         }
     }
 
-    /** 第一个视频流的分辨率 "WxH"（手工扫描，禁正则——见 durationSec 注）；读不到返回 null。 */
+    /**
+     * 第一个视频流的分辨率 "WxH"（手工扫描，禁正则——见 durationSec 注）；读不到返回 null。
+     * <p>⚠ 2026-10-04 修：旧实现抓到的是 codec tag 的十六进制（如 avc1 / 0x31637661）而不是分辨率。
+     * 现要求：左侧数字 ≥2 位（排除 "0x…"），且尺寸后面紧跟分隔符（, 空格 [ 或行尾）。
+     */
     public static String videoResolution(String ffmpeg, Path f) {
         Out o = run(List.of(ffmpeg, "-hide_banner", "-i", f.toString()), null, null, 60);
         String s = o.err();
@@ -116,10 +123,13 @@ public final class Proc {
             if (c >= '0' && c <= '9') {
                 int j = i;
                 while (j < end && s.charAt(j) >= '0' && s.charAt(j) <= '9') j++;
-                if (j < end && s.charAt(j) == 'x' && j + 1 < end && s.charAt(j + 1) >= '0' && s.charAt(j + 1) <= '9') {
+                if (j - i >= 2 && j < end && s.charAt(j) == 'x' && j + 1 < end && s.charAt(j + 1) >= '0' && s.charAt(j + 1) <= '9') {
                     int k = j + 1;
                     while (k < end && s.charAt(k) >= '0' && s.charAt(k) <= '9') k++;
-                    return s.substring(i, k);
+                    char after = k < end ? s.charAt(k) : ',';
+                    if (after == ',' || after == ' ' || after == '[' || after == '\r') {
+                        return s.substring(i, k);
+                    }
                 }
                 i = j;
             } else i++;
