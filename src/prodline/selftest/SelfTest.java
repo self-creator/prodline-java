@@ -43,7 +43,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 128;   // 改断言后按输出提示同步改
+    private static final int EXPECTED_CHECKS = 133;   // 改断言后按输出提示同步改（T47 新增 5 条）
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -96,6 +96,7 @@ public final class SelfTest {
             t42_buildFreshness();
             t43_flowDeadLinkSentinel();
             t44_standardFlowLintAll();
+            t47_synthRigidWiring();
             t45_runGovernance();
             t46_gpuIdleGuard();
         } catch (Exception e) {
@@ -2719,6 +2720,79 @@ public final class SelfTest {
         }
         check("T44 flows 的 @paths 键名/邻接字符不得含中文或非 ASCII（封项目内容进系统资产）",
                 badKeys.isEmpty(), badKeys.isEmpty() ? null : String.join("; ", badKeys));
+    }
+
+    // ── T47 voice.synthRigid 参数透传规格（新增能力，白盒钉死接线）────────────
+    // 不跑真实合成（需 GSV 服务 + ffmpeg 实测 + 能力仓库脚本，留待 capability 仓单测）；
+    // 这里只钉死：① action 已注册；② 缺 pluginsDir 必 FAIL（fail-closed，不白跑）；
+    // ③ 全输入齐时 ScriptBridge 把全部 CLI 旗标正确透传（cmd 组装不受执行成败影响）。
+    private static void t47_synthRigidWiring() throws Exception {
+        Path dir = Files.createTempDirectory("prodline-t47");
+        Path lines = dir.resolve("lines.json");
+        Files.writeString(lines, "[{\"who\":\"a\",\"text\":\"x\",\"shot\":1}]");
+        Path shots = dir.resolve("shots.json");
+        Files.writeString(shots, "[{\"shot_id\":1,\"start\":0.0,\"end\":5.0}]");
+        Path vmap = dir.resolve("voice_map.json");
+        Files.writeString(vmap, "{\"a\":{\"ref_audio\":\"r.wav\",\"prompt_text\":\"p\"}}");
+        // ③ 用真参考音（预检 ref 文件必须存在才放行进刚性分支）
+        Path ref = dir.resolve("ref.wav");
+        Files.write(ref, prodline.plugins.VoicePlugin.silentWav(2.0, 16000));
+        Path vmapValid = dir.resolve("voice_map_valid.json");
+        Files.writeString(vmapValid, "{\"a\":{\"ref_audio\":" + Json.write(ref.toString())
+                + ",\"prompt_text\":\"p\"}}");
+        Path outDir = dir.resolve("_audio");
+        Path tl = dir.resolve("timeline.json");
+
+        var ctx = new CapabilityContext(null, new EventBus(), Map.of(), dir);
+        new prodline.plugins.VoicePlugin().apply(ctx);
+        Capability.Action a = ctx.actions().get("voice.synthRigid");
+        check("T47 voice.synthRigid 已注册", a != null, a == null ? "voice.synthRigid 未在 VoicePlugin 注册" : null);
+        if (a == null) return;
+
+        // ① 缺 pluginsDir → FAIL（fail-closed：没能力脚本不白跑）
+        var miss = a.run(Map.of("lines", lines.toString(), "shots", shots.toString(),
+                "voiceMap", vmap.toString(), "outDir", outDir.toString(), "timelineOut", tl.toString()));
+        check("T47 voice.synthRigid: 缺 pluginsDir → FAIL",
+                Capability.ActionResult.FAIL.equals(miss.status())
+                        && String.valueOf(miss.data().get("why")).contains("pluginsDir"),
+                "status=" + miss.status() + " why=" + miss.data().get("why"));
+
+        // ② 全输入齐 + 现有 pluginsDir → 即便脚本缺失/无 python，cmd 仍被正确组装（旗标透传钉死）
+        Map<String, Object> args2 = new LinkedHashMap<>();
+        args2.put("pluginsDir", dir.toString()); args2.put("python", "python");
+        args2.put("apiUrl", "http://127.0.0.1:9/tts"); args2.put("ffmpeg", "ffmpeg");
+        args2.put("lines", lines.toString()); args2.put("shots", shots.toString());
+        args2.put("voiceMap", vmap.toString()); args2.put("outDir", outDir.toString());
+        args2.put("timelineOut", tl.toString());
+        args2.put("leadIn", 0.30); args2.put("intraGap", 0.20); args2.put("shotGap", 0.12);
+        args2.put("maxLineSec", 4.85); args2.put("speedCap", 3.0); args2.put("speedHard", 3.5);
+        args2.put("sampleSteps", 48); args2.put("prefix", "line_");
+        args2.put("leadTol", 0.35); args2.put("overTol", 1.30); args2.put("timeoutSec", 30);
+        var ran = a.run(args2);
+        String cmd = String.valueOf(ran.data().get("cmd"));
+        boolean wired = cmd.contains("synth_rigid.py")
+                && cmd.contains("--lines") && cmd.contains("--shots") && cmd.contains("--voice-map")
+                && cmd.contains("--out-dir") && cmd.contains("--timeline-out")
+                && cmd.contains("--lead-in") && cmd.contains("--intra-gap") && cmd.contains("--shot-gap")
+                && cmd.contains("--max-line-sec") && cmd.contains("--speed-cap") && cmd.contains("--speed-hard")
+                && cmd.contains("--sample-steps") && cmd.contains("--prefix")
+                && cmd.contains("--lead-tol") && cmd.contains("--over-tol")
+                && cmd.contains("--api-url") && cmd.contains("--ffmpeg");
+        check("T47 voice.synthRigid: 参数透传规格完整（cmd 含全部 CLI 旗标）", wired,
+                cmd.length() > 500 ? cmd.substring(0, 500) : cmd);
+
+        // ③ voice.synth 刚性分支：传了 shots 但缺 pluginsDir → 切到刚性路径并 FAIL（fail-closed，不白跑）
+        Capability.Action synthA = ctx.actions().get("voice.synth");
+        check("T47 voice.synth 已注册（刚性分支宿主）", synthA != null, synthA == null ? "voice.synth 未注册" : null);
+        if (synthA != null) {
+            var rb = synthA.run(Map.of("lines", lines.toString(), "voiceMap", vmapValid.toString(),
+                    "outDir", outDir.toString(), "ffmpeg", "ffmpeg", "timelineOut", tl.toString(),
+                    "shots", shots.toString()));
+            check("T47 voice.synth: 传 shots 缺 pluginsDir → 刚性分支 FAIL（不白跑 GSV）",
+                    Capability.ActionResult.FAIL.equals(rb.status())
+                            && String.valueOf(rb.data().get("why")).contains("pluginsDir"),
+                    "status=" + rb.status() + " why=" + rb.data().get("why"));
+        }
     }
 
     private static Path classFor(Path java, Path srcRoot) {

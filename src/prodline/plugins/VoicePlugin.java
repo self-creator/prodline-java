@@ -54,6 +54,8 @@ public final class VoicePlugin implements Capability {
         ctx.registerAction("voice.seed", VoicePlugin::seed);
         ctx.registerAction("voice.trim", VoicePlugin::trim);
         ctx.registerAction("voice.synth", VoicePlugin::synth);
+        // 2026-10-05 新增：刚性时间轴合成（按镜窗约束压窗 + 防跨镜重叠），EP01 实证逻辑抽离进 capability
+        ctx.registerAction("voice.synthRigid", VoicePlugin::synthRigid);
         ctx.registerAction("voice.mix", VoicePlugin::mix);
         // 2026-10-04 全量搬迁补齐：定角 / 音轨守卫 / 种子守卫 / 配乐 / 模型拉取
         ctx.registerAction("voice.cast", VoicePlugin::cast);
@@ -184,6 +186,19 @@ public final class VoicePlugin implements Capability {
         }
         if (!errs.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "音色表不全", "errors", errs));
 
+        // ★ 2026-10-05：刚性模式——传了 shots 窗表即切换为「按镜窗压窗 + 防跨镜重叠」合成
+        // （EP01 实证逻辑；算法抽离进能力仓库 audio-voice/synth_rigid.py，Java 侧仅透传+记账）。
+        // 不传 shots 时走原全局 speed_factor 顺序合成（保持旧行为，T27 不受影响）。
+        // 刚性模式需 python + pluginsDir（指向能力仓库 audio-voice 目录），缺失即 FAIL 提示补齐。
+        String shotsPath = Json.strOr(args, "shots", null);
+        if (shotsPath != null && !shotsPath.isEmpty()) {
+            String tlOut = Json.strOr(args, "timelineOut", outDir.resolve("timeline.json").toString());
+            Map<String, Object> rigidArgs = new LinkedHashMap<>(args);
+            rigidArgs.put("outDir", outDirS);
+            rigidArgs.put("timelineOut", tlOut);
+            return rigidSynthRun(rigidArgs);
+        }
+
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         List<Map<String, Object>> tl = new ArrayList<>();
         List<Double> durs = new ArrayList<>();
@@ -309,6 +324,85 @@ public final class VoicePlugin implements Capability {
         d.put("mode", mode);
         if (!warns.isEmpty()) d.put("warns", warns);
         return Capability.ActionResult.pass(d);
+    }
+
+    /**
+     * 刚性时间轴合成（通用算法）：按镜窗约束压窗 + 防跨镜重叠，调能力仓库 audio-voice/synth_rigid.py。
+     * 纯函数逻辑（compress_shot/build_timeline/verify）在 capability 仓已单测覆盖；Java 侧只做
+     * 参数透传 + 判退出码 + 读 [synth_rigid] SUMMARY 记账，不重写已验证逻辑。
+     * <p>被两个入口共用：① 独立 action voice.synthRigid；② voice.synth 的刚性模式（传了 shots 窗表即切换）。
+     */
+    private static final String[][] RIGID_SPEC = new String[][]{
+            {"lines", "--lines", "R"},
+            {"shots", "--shots", "R"},
+            {"voiceMap", "--voice-map", "R"},
+            {"apiUrl", "--api-url", "s"},
+            {"ffmpeg", "--ffmpeg", "s"},
+            {"outDir", "--out-dir", "s"},
+            {"timelineOut", "--timeline-out", "s"},
+            {"leadIn", "--lead-in", "f"},
+            {"intraGap", "--intra-gap", "f"},
+            {"shotGap", "--shot-gap", "f"},
+            {"maxLineSec", "--max-line-sec", "f"},
+            {"speedCap", "--speed-cap", "f"},
+            {"speedHard", "--speed-hard", "f"},
+            {"sampleSteps", "--sample-steps", "i"},
+            {"prefix", "--prefix", "s"},
+            {"leadTol", "--lead-tol", "f"},
+            {"overTol", "--over-tol", "f"},
+    };
+
+    private static Capability.ActionResult rigidSynthRun(Map<String, Object> args) {
+        String pluginsDir = Json.strOr(args, "pluginsDir", null);
+        if (pluginsDir == null || !Files.isDirectory(Path.of(pluginsDir))) {
+            return Capability.ActionResult.fail(Map.of("why", "刚性合成缺少 pluginsDir（能力脚本 synth_rigid.py 所在目录）"));
+        }
+        List<String> c;
+        try {
+            c = ScriptBridge.cmd(args, "synth_rigid.py", RIGID_SPEC);
+        } catch (RuntimeException e) {
+            return Capability.ActionResult.fail(Map.of("why", "刚性合成参数组装失败：" + e.getMessage()));
+        }
+        Map<String, String> env = new LinkedHashMap<>();
+        String projectRoot = Json.strOr(args, "projectRoot", null);
+        if (projectRoot != null && !projectRoot.isEmpty()) env.put("PRODLINE_PROJECT", projectRoot);
+        // 中文 Windows 下脚本 print 非 GBK 字符会 UnicodeEncodeError（输出乱码/脚本自己挂）
+        env.put("PYTHONUTF8", "1");
+        env.put("PYTHONIOENCODING", "utf-8");
+        Proc.Out o = Proc.run(c, Path.of(pluginsDir), env, Json.longOr(args, "timeoutSec", 7200));
+
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("script", "synth_rigid.py");
+        d.put("cmd", c.toString());
+        d.put("exit", o.code());
+        d.put("stderrTail", o.errTail(12));
+        d.put("stdoutTail", o.outTail(15));
+        // 机读摘要记账：脚本打 [synth_rigid] SUMMARY {json}，合成失败/跨镜重叠 = 硬伤，必须由 action FAIL
+        Map<String, Object> sum = ScriptBridge.summary(o.out(), "synth_rigid");
+        if (sum != null) {
+            long failed = (long) ScriptBridge.num(sum.get("failed"), 0);
+            long overlaps = (long) ScriptBridge.num(sum.get("overlaps"), 0);
+            d.put("produced", sum.get("produced"));
+            d.put("failed", failed);
+            d.put("overlaps", overlaps);
+            d.put("maxDrift", sum.get("maxDrift"));
+            d.put("totalSec", sum.get("totalSec"));
+            if (failed > 0 || overlaps > 0 || o.code() != 0) {
+                d.put("why", "刚性合成未达标：failed=" + failed + " overlaps=" + overlaps
+                        + "（exit " + o.code() + "）—— 台词超窗压不进或跨镜重叠，需拆句 / 调 speedHard / 核对 shots 窗长");
+                return Capability.ActionResult.fail(d);
+            }
+        } else if (o.code() != 0) {
+            d.put("why", "刚性合成失败（exit " + o.code() + "，且无 SUMMARY 摘要——脚本可能中途崩）");
+            return Capability.ActionResult.fail(d);
+        }
+        d.put("ok", true);
+        return Capability.ActionResult.pass(d);
+    }
+
+    /** voice.synthRigid 独立 action：与 voice.synth 平级的刚性合成入口（供自定义/adhoc 编排直接调用）。 */
+    public static Capability.ActionResult synthRigid(Map<String, Object> args) {
+        return rigidSynthRun(args);
     }
 
     // ── voice.mix：按 timeline 把逐句 wav 混成整轨（与字幕同源）──

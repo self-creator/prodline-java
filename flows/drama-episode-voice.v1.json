@@ -1,242 +1,244 @@
 {
- "_schema": "prodline-java/flow-template/v1",
- "_note": "标准编排资产（系统侧）：GSV 音色 + 字幕对齐路线。与 drama-episode.v1（EdgeTTS 混音、无字幕）并列——一条流=一种生产路线，项目用 flow.name 选。2026-10-04 立：起因是标准编排里根本没有字幕环节（剪辑单长期只能手写『字幕: 待烧录』），音色与字幕一直靠项目侧临时脚本补，不属于系统。角色与口音一律由项目侧 voiceMap/音色设计表驱动，本流不含任何角色或方言。",
- "name": "drama-episode-voice",
- "version": "v1",
- "title": "单集正片标准链（音色版）：创意包检查→G0→出片→时长门禁→参考图台账→逐句合成→整轨混音→音频门禁→拼接→字幕生成→字幕烧录→成片门禁→归档（口型为 extendAllow 白名单扩展）",
- "required": [
-   "creative",
-   "g0",
-   "gen",
-   "g1",
-   "voice_synth",
-   "voice_mix",
-   "g2",
-   "final",
-   "subtitle_build",
-   "subtitle_burn",
-   "g3"
- ],
- "extendAllow": [
-   "lipsync_plan",
-   "lipsync_batch",
-   "lipsync_merge",
-   "g4",
-   "archive",
-   "archive_audio"
- ],
-   "_note_lipsync": "2026-10-04 修「出厂默认必违反能力契约」：原先 lipsync_plan / lipsync_batch / lipsync_merge 三阶段都写在默认结构里且 optional=true，而 lipsync_merge 的 shots 出厂值是空数组 —— LipsyncPlugin.merge 遇 shots.isEmpty() 直接 FAIL（这是对的），叠加 optional ⇒ 每次 FAIL→降级 SKIP，@@paths.lipsyncMergedDir 无人生成，final 仍照跑并产出没合口型的成片，且没人会看到红灯。现把这三阶段移出默认结构、只留在 extendAllow 白名单：要上口型的项目**必须显式提供**（在 profile 的 workflow.stages 里补三阶段，带真实 shots、waits 与 action），lint 白名单放行、R4 仍不许削弱依赖；默认不启用时 final 的 clipsDir 指向 @paths.shotsDir（原始素材）——「没做口型」从此是显式的，不再伪装成「做了但没人看见失败」。（说明：备注里不要直接写 paths 占位符的字面形状——标准流的键收集器会把它当成真引用，备注提一句就害得每个 profile 都要多填一个绑定键；要写就转义一层。）",
- "stages": [
-   {
-     "id": "creative",
-     "action": "gates.requires",
-     "args": {
-       "requires": [
-         "@paths.storyboard",
-         "@paths.charCardDir",
-         "@paths.sceneLibDir",
-         "@paths.dialogue",
-         "@paths.voiceMap"
-       ]
-     },
-     "_note": "音色路线额外要求台词表与音色表就位（缺一即列缺失清单，不进 gen）",
-     "waits": []
-   },
-   {
-     "id": "g0",
-     "action": "gates.storyboard",
-     "args": {
-       "storyboard": "@paths.storyboard",
-       "charsDir": "@paths.charCardDir",
-       "scenesDir": "@paths.sceneLibDir",
-       "requireVisualBasis": true
-     },
-     "waits": [
-       "stage.creative.done"
-     ]
-   },
-   {
-     "id": "gen",
-     "action": "v41.gen",
-     "args": {
-       "start": 1
-     },
-     "waits": [
-       "stage.g0.done"
-     ]
-   },
-   {
-     "id": "g1",
-     "action": "gates.shotDurations",
-     "args": {
-       "shotsDir": "@paths.shotsDir",
-       "shotsPrefix": "@paths.shotPrefix",
-       "shotsSuffix": "@paths.shotSuffix",
-       "storyboard": "@paths.storyboard",
-       "fps": 16
-     },
-     "waits": [
-       "stage.gen.done"
-     ]
-   },
-   {
-     "id": "g4",
-     "action": "gates.referenceGraph",
-     "args": {
-       "storyboard": "@paths.storyboard",
-       "edl": "@paths.edl"
-     },
-     "_note": "参考图—分镜一致性台账（告警型：记 limitation，不阻断）",
-     "waits": [
-       "stage.g1.done"
-     ]
-   },
-   {
-     "id": "voice_synth",
-     "action": "voice.synth",
-     "args": {
-       "apiUrl": "@paths.gsvUrl",
-       "lines": "@paths.dialogue",
-       "voiceMap": "@paths.voiceMap",
-       "outDir": "@paths.voiceOutDir",
-       "ffmpeg": "@paths.ffmpeg",
-       "mode": "measured",
-       "gapSec": 0.35,
-       "tailSec": 0.6,
-       "sampleSteps": 48,
-       "timelineOut": "@paths.timeline"
-     },
-     "_note": "逐句合成 + 实测时长累加 → timeline.json（音轨与字幕的唯一时间轴真相源；台词表里的 at 只是估算值，不采信）",
-     "waits": [
-       "stage.g4.done"
-     ]
-   },
-   {
-     "id": "voice_mix",
-     "action": "voice.mix",
-     "args": {
-       "timeline": "@paths.timeline",
-       "ffmpeg": "@paths.ffmpeg",
-       "out": "@paths.mixedAudio",
-       "sampleRate": 32000
-     },
-     "_note": "按 timeline 的 start 逐句 adelay 混成整轨——与字幕同源，杜绝『字幕对不上声音』",
-     "waits": [
-       "stage.voice_synth.done"
-     ]
-   },
-   {
-     "id": "g2",
-     "action": "gates.audioSegments",
-     "args": {
-       "audioDir": "@paths.voiceOutDir",
-       "segments": [
-         {
-           "prefix": "line_",
-           "suffix": ".wav"
-         }
-       ],
-       "expectedCount": 0,
-       "freshMinutes": 720,
-       "requireTag": false
-     },
-     "_note": "逐句音频门禁：数量/新鲜度；expectedCount 由项目 flow.args 覆盖（0=只查存在与新鲜度）",
-     "waits": [
-       "stage.voice_mix.done"
-     ]
-   },
-   {
-     "id": "final",
-     "action": "edit.assemble",
-     "_note": "默认拼 @paths.shotsDir（原始素材）。启用口型扩展（extendAllow 的 lipsync_merge）后，把这里改成 @@paths.lipsyncMergedDir —— 那句「口型没做 = 不许出片」的约定才真正落地（写 @@ 是**转义**：说明文字里的占位符不算引用，否则每个 profile 都会被多要一个绑定键）。",
-     "args": {
-       "edl": "@paths.edl",
-       "clipsDir": "@paths.shotsDir",
-       "clipPrefix": "@paths.shotPrefix",
-       "clipSuffix": "@paths.shotSuffix",
-       "audio": "@paths.mixedAudio",
-       "ffmpeg": "@paths.ffmpeg",
-       "out": "@paths.expectedFinal"
-     },
-     "waits": [
-       "stage.g2.done"
-     ]
-   },
-   {
-     "id": "subtitle_build",
-     "action": "subtitle.build",
-     "args": {
-       "timeline": "@paths.timeline",
-       "audio": "@paths.mixedAudio",
-       "ffmpeg": "@paths.ffmpeg",
-       "out": "@paths.srt",
-       "maxChars": 18,
-       "minSec": 0.8,
-       "toleranceSec": 0.5,
-       "requireAlign": true
-     },
-     "_note": "字幕时间轴只读 timeline（与音轨同源）；requireAlign=true——字幕末条与整轨差超容差直接 FAIL，不许带病出片",
-     "waits": [
-       "stage.final.done"
-     ]
-   },
-   {
-     "id": "subtitle_burn",
-     "action": "subtitle.burn",
-     "args": {
-       "video": "@paths.expectedFinal",
-       "srt": "@paths.srt",
-       "ffmpeg": "@paths.ffmpeg",
-       "out": "@paths.subtitledFinal",
-       "fontName": "Microsoft YaHei",
-       "fontSize": 20,
-       "marginV": 60
-     },
-     "waits": [
-       "stage.subtitle_build.done"
-     ]
-   },
-   {
-     "id": "g3",
-     "action": "gates.final",
-     "args": {
-       "video": "@paths.subtitledFinal",
-       "audio": "@paths.mixedAudio",
-       "ffmpeg": "@paths.ffmpeg",
-       "toleranceSec": 0.5,
-       "expectResolution": "@paths.expectResolution",
-       "storyboard": "@paths.storyboard",
-       "charRefsDir": "@paths.charRefsDir",
-       "requireWhisper": false
-     },
-     "_note": "成片门禁检查带字幕成片（交付物就是它），音画差 ≤0.5s",
-     "waits": [
-       "stage.subtitle_burn.done"
-     ]
-   },
-   {
-     "id": "archive",
-     "action": "archive.copy",
-     "args": {
-       "from": "@paths.subtitledFinal",
-       "toDir": "@paths.finalOutDir",
-       "name": "@paths.archiveVideoName"
-     },
-     "waits": [
-       "stage.g3.done"
-     ]
-   },
-   {
-     "id": "archive_audio",
-     "action": "archive.copy",
-     "args": {
-       "from": "@paths.mixedAudio",
-       "toDir": "@paths.audioOutDir",
-       "name": "@paths.archiveAudioName"
-     },
-     "waits": [
-       "stage.archive.done"
-     ]
-   }
- ]
+  "_schema": "prodline-java/flow-template/v1",
+  "_note": "标准编排资产（系统侧）：GSV 音色 + 字幕对齐路线。与 drama-episode.v1（EdgeTTS 混音、无字幕）并列——一条流=一种生产路线，项目用 flow.name 选。2026-10-04 立：起因是标准编排里根本没有字幕环节（剪辑单长期只能手写『字幕: 待烧录』），音色与字幕一直靠项目侧临时脚本补，不属于系统。角色与口音一律由项目侧 voiceMap/音色设计表驱动，本流不含任何角色或方言。",
+  "name": "drama-episode-voice",
+  "version": "v1",
+  "title": "单集正片标准链（音色版）：创意包检查→G0→出片→时长门禁→参考图台账→逐句合成→整轨混音→音频门禁→拼接→字幕生成→字幕烧录→成片门禁→归档（口型为 extendAllow 白名单扩展）",
+  "required": [
+    "creative",
+    "g0",
+    "gen",
+    "g1",
+    "voice_synth",
+    "voice_mix",
+    "g2",
+    "final",
+    "subtitle_build",
+    "subtitle_burn",
+    "g3"
+  ],
+  "extendAllow": [
+    "lipsync_plan",
+    "lipsync_batch",
+    "lipsync_merge",
+    "voice_synth_rigid",
+    "g4",
+    "archive",
+    "archive_audio"
+  ],
+  "_note_synthRigid": "刚性时间轴合成（按镜窗压窗+防跨镜重叠）已沉淀进协议，两种接入方式：① 首选——在标准 drama-episode-voice 流里，给 voice_synth 阶段加 shots 窗表（视频实测的镜窗 JSON）即切换为刚性模式，动作名不变（R3 不受影响），下游 voice_mix/subtitle_build 零改造；刚性模式需 python+pluginsDir（指向能力仓库 audio-voice 目录），缺失即 FAIL 提示补齐。② 自定义/adhoc 编排可直接调独立 action voice.synthRigid（已加入 extendAllow 白名单，作为额外阶段 id voice_synth_rigid）。通用算法见能力仓库 audio-voice/synth_rigid.py（EP01 实证逻辑抽离，纯函数 compress_shot/build_timeline/verify 在仓内有单测）。",
+  "_note_lipsync": "2026-10-04 修「出厂默认必违反能力契约」：原先 lipsync_plan / lipsync_batch / lipsync_merge 三阶段都写在默认结构里且 optional=true，而 lipsync_merge 的 shots 出厂值是空数组 —— LipsyncPlugin.merge 遇 shots.isEmpty() 直接 FAIL（这是对的），叠加 optional ⇒ 每次 FAIL→降级 SKIP，@@paths.lipsyncMergedDir 无人生成，final 仍照跑并产出没合口型的成片，且没人会看到红灯。现把这三阶段移出默认结构、只留在 extendAllow 白名单：要上口型的项目**必须显式提供**（在 profile 的 workflow.stages 里补三阶段，带真实 shots、waits 与 action），lint 白名单放行、R4 仍不许削弱依赖；默认不启用时 final 的 clipsDir 指向 @paths.shotsDir（原始素材）——「没做口型」从此是显式的，不再伪装成「做了但没人看见失败」。（说明：备注里不要直接写 paths 占位符的字面形状——标准流的键收集器会把它当成真引用，备注提一句就害得每个 profile 都要多填一个绑定键；要写就转义一层。）",
+  "stages": [
+    {
+      "id": "creative",
+      "action": "gates.requires",
+      "args": {
+        "requires": [
+          "@paths.storyboard",
+          "@paths.charCardDir",
+          "@paths.sceneLibDir",
+          "@paths.dialogue",
+          "@paths.voiceMap"
+        ]
+      },
+      "_note": "音色路线额外要求台词表与音色表就位（缺一即列缺失清单，不进 gen）",
+      "waits": []
+    },
+    {
+      "id": "g0",
+      "action": "gates.storyboard",
+      "args": {
+        "storyboard": "@paths.storyboard",
+        "charsDir": "@paths.charCardDir",
+        "scenesDir": "@paths.sceneLibDir",
+        "requireVisualBasis": true
+      },
+      "waits": [
+        "stage.creative.done"
+      ]
+    },
+    {
+      "id": "gen",
+      "action": "v41.gen",
+      "args": {
+        "start": 1
+      },
+      "waits": [
+        "stage.g0.done"
+      ]
+    },
+    {
+      "id": "g1",
+      "action": "gates.shotDurations",
+      "args": {
+        "shotsDir": "@paths.shotsDir",
+        "shotsPrefix": "@paths.shotPrefix",
+        "shotsSuffix": "@paths.shotSuffix",
+        "storyboard": "@paths.storyboard",
+        "fps": 16
+      },
+      "waits": [
+        "stage.gen.done"
+      ]
+    },
+    {
+      "id": "g4",
+      "action": "gates.referenceGraph",
+      "args": {
+        "storyboard": "@paths.storyboard",
+        "edl": "@paths.edl"
+      },
+      "_note": "参考图—分镜一致性台账（告警型：记 limitation，不阻断）",
+      "waits": [
+        "stage.g1.done"
+      ]
+    },
+    {
+      "id": "voice_synth",
+      "action": "voice.synth",
+      "args": {
+        "apiUrl": "@paths.gsvUrl",
+        "lines": "@paths.dialogue",
+        "voiceMap": "@paths.voiceMap",
+        "outDir": "@paths.voiceOutDir",
+        "ffmpeg": "@paths.ffmpeg",
+        "mode": "measured",
+        "gapSec": 0.35,
+        "tailSec": 0.6,
+        "sampleSteps": 48,
+        "timelineOut": "@paths.timeline"
+      },
+      "_note": "逐句合成+实测时长累加→timeline.json（音轨与字幕的唯一时间轴真相源；台词表里的 at 只是估算值，不采信）。★ 刚性模式：本阶段收到 shots（视频实测镜窗表）即切换为「按镜窗压窗+逐句迭代提速+防跨镜重叠」合成，产出与全局 speed_factor 模式同 schema 的 timeline.json，下游零改造。刚性模式需 python+pluginsDir（指向能力仓库 audio-voice 目录），并需给本阶段传 shots / python / pluginsDir 三参（可在 profile 的 flow.args.voice_synth 里补）。不传 shots 时保持原全局 speed_factor 行为。",
+      "waits": [
+        "stage.g4.done"
+      ]
+    },
+    {
+      "id": "voice_mix",
+      "action": "voice.mix",
+      "args": {
+        "timeline": "@paths.timeline",
+        "ffmpeg": "@paths.ffmpeg",
+        "out": "@paths.mixedAudio",
+        "sampleRate": 32000
+      },
+      "_note": "按 timeline 的 start 逐句 adelay 混成整轨——与字幕同源，杜绝『字幕对不上声音』",
+      "waits": [
+        "stage.voice_synth.done"
+      ]
+    },
+    {
+      "id": "g2",
+      "action": "gates.audioSegments",
+      "args": {
+        "audioDir": "@paths.voiceOutDir",
+        "segments": [
+          {
+            "prefix": "line_",
+            "suffix": ".wav"
+          }
+        ],
+        "expectedCount": 0,
+        "freshMinutes": 720,
+        "requireTag": false
+      },
+      "_note": "逐句音频门禁：数量/新鲜度；expectedCount 由项目 flow.args 覆盖（0=只查存在与新鲜度）",
+      "waits": [
+        "stage.voice_mix.done"
+      ]
+    },
+    {
+      "id": "final",
+      "action": "edit.assemble",
+      "_note": "默认拼 @paths.shotsDir（原始素材）。启用口型扩展（extendAllow 的 lipsync_merge）后，把这里改成 @@paths.lipsyncMergedDir —— 那句「口型没做 = 不许出片」的约定才真正落地（写 @@ 是**转义**：说明文字里的占位符不算引用，否则每个 profile 都会被多要一个绑定键）。",
+      "args": {
+        "edl": "@paths.edl",
+        "clipsDir": "@paths.shotsDir",
+        "clipPrefix": "@paths.shotPrefix",
+        "clipSuffix": "@paths.shotSuffix",
+        "audio": "@paths.mixedAudio",
+        "ffmpeg": "@paths.ffmpeg",
+        "out": "@paths.expectedFinal"
+      },
+      "waits": [
+        "stage.g2.done"
+      ]
+    },
+    {
+      "id": "subtitle_build",
+      "action": "subtitle.build",
+      "args": {
+        "timeline": "@paths.timeline",
+        "audio": "@paths.mixedAudio",
+        "ffmpeg": "@paths.ffmpeg",
+        "out": "@paths.srt",
+        "maxChars": 18,
+        "minSec": 0.8,
+        "toleranceSec": 0.5,
+        "requireAlign": true
+      },
+      "_note": "字幕时间轴只读 timeline（与音轨同源）；requireAlign=true——字幕末条与整轨差超容差直接 FAIL，不许带病出片",
+      "waits": [
+        "stage.final.done"
+      ]
+    },
+    {
+      "id": "subtitle_burn",
+      "action": "subtitle.burn",
+      "args": {
+        "video": "@paths.expectedFinal",
+        "srt": "@paths.srt",
+        "ffmpeg": "@paths.ffmpeg",
+        "out": "@paths.subtitledFinal",
+        "fontName": "Microsoft YaHei",
+        "fontSize": 20,
+        "marginV": 60
+      },
+      "waits": [
+        "stage.subtitle_build.done"
+      ]
+    },
+    {
+      "id": "g3",
+      "action": "gates.final",
+      "args": {
+        "video": "@paths.subtitledFinal",
+        "audio": "@paths.mixedAudio",
+        "ffmpeg": "@paths.ffmpeg",
+        "toleranceSec": 0.5,
+        "expectResolution": "@paths.expectResolution",
+        "storyboard": "@paths.storyboard",
+        "charRefsDir": "@paths.charRefsDir",
+        "requireWhisper": false
+      },
+      "_note": "成片门禁检查带字幕成片（交付物就是它），音画差 ≤0.5s",
+      "waits": [
+        "stage.subtitle_burn.done"
+      ]
+    },
+    {
+      "id": "archive",
+      "action": "archive.copy",
+      "args": {
+        "from": "@paths.subtitledFinal",
+        "toDir": "@paths.finalOutDir",
+        "name": "@paths.archiveVideoName"
+      },
+      "waits": [
+        "stage.g3.done"
+      ]
+    },
+    {
+      "id": "archive_audio",
+      "action": "archive.copy",
+      "args": {
+        "from": "@paths.mixedAudio",
+        "toDir": "@paths.audioOutDir",
+        "name": "@paths.archiveAudioName"
+      },
+      "waits": [
+        "stage.archive.done"
+      ]
+    }
+  ]
 }
