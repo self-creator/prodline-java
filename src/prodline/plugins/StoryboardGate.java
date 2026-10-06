@@ -25,6 +25,13 @@ import java.util.Map;
  *      （素材缺失在 gen 前拦，而不是出了 16 镜才发现"路人脸"）
  *      三态：目录未配置/读不了 → FAIL（缺配置不是"已核验"；读不了更不是"缺图"）；
  *      分镜未声明 scenes → 记 N/A，不假装核过。
+ *   ⑤ 参考图槽位齐备：visual 里引用的每个 `<Picture N>` 都必须有**对应的一张绑定参考图**
+ *      （`refs_all` 按序对应 Picture 1..N）。缺一张即 FAIL，且点名缺的是第几张。
+ *      起因：2026-10-06 天师预告片 —— 12 镜提示词全部引用 `<Picture 2>`（=起始帧构图），
+ *      但每镜只绑了 1 张角色定妆照 ⇒ **「起始帧」始终没进 ref_images**，模型只能靠文字猜构图；
+ *      而 ComfyUI **照样返回 success**、 produits 照样落盘、全链照样 PASS ⇒ 一张参考图静默丢失。
+ *      与 H3NativePlugin 的 need-list 同源思路：**有意使用的槽位缺一即 FAIL**，
+ *      不许塌缩成 WARN（WARN 会被读成"检过、有点小问题"，而真实情况是"根本没绑"）。
  * 全零正则（本机 JDK 正则不可信，见 README）；素材实存检查即 G3 素材版本戳的"前移半"。
  */
 public final class StoryboardGate {
@@ -35,7 +42,9 @@ public final class StoryboardGate {
             return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 storyboard"));
         }
         boolean requireBasis = Json.boolOr(args, "requireVisualBasis", true);
+        boolean requirePictureRefs = Json.boolOr(args, "requirePictureRefs", true);
         long framesDefault = Json.longOr(args, "framesDefault", 96);
+        int pictureChecked = 0, pictureNa = 0;
         Map<String, Object> out = new LinkedHashMap<>();
         List<String> errors = new ArrayList<>();
 
@@ -73,6 +82,37 @@ public final class StoryboardGate {
             if (Json.longOr(shot, "frames", framesDefault) <= 0) errors.add("shot " + i + ": frames<=0");
             if (requireBasis && String.valueOf(shot.getOrDefault("visualBasis", "")).isBlank()) {
                 errors.add("shot " + i + ": 缺 visualBasis（60号协议v2：视觉依据必填）");
+            }
+            // ⑤ 参考图槽位齐备（<Picture N> 必须逐张有绑定图；缺 = 静默丢参考图）
+            if (requirePictureRefs) {
+                List<Integer> pics = pictureRefs(visual);
+                if (pics.isEmpty()) {
+                    pictureNa++;
+                } else {
+                    pictureChecked++;
+                    int actual = Json.arrOr(shot, "refs_all").size();
+                    int max = 0;
+                    for (int p : pics) if (p > max) max = p;
+                    // 编号须为连续的 1..max：断层说明提示词写错了号（N 与实际图对不上位）
+                    boolean contiguous = true;
+                    for (int n = 1; n <= max; n++) if (!pics.contains(Integer.valueOf(n))) contiguous = false;
+                    if (!contiguous) {
+                        errors.add("shot " + i + ": <Picture N> 编号不连续 " + pics + "（须为 1.." + max
+                                + "，否则 N 与绑定图对不上位）");
+                    }
+                    if (max > actual) {
+                        StringBuilder miss = new StringBuilder();
+                        for (int n = actual + 1; n <= max; n++) {
+                            if (miss.length() > 0) miss.append('/');
+                            miss.append("Picture ").append(n);
+                            // 最后一号通常是「起始帧/开局构图」——单独点名，避免被当成普通出戏参考漏改
+                            if (n == max && isOpeningFrame(visual, n)) miss.append("(起始帧)");
+                        }
+                        errors.add("shot " + i + ": 缺参考图绑定 —— 提示词引用 <Picture 1.." + max
+                                + ">，实际只绑 " + actual + " 张；未绑定：" + miss
+                                + "（ComfyUI 会照常出片并 success ⇒ 参考图静默丢失，必须在这里拦）");
+                    }
+                }
             }
         }
 
@@ -134,6 +174,9 @@ public final class StoryboardGate {
 
         out.put("shots", i);
         out.put("chars", chars.size());
+        out.put("pictureRefCheck", requirePictureRefs
+                ? ("checked=" + pictureChecked + " 镜（另有 " + pictureNa + " 镜未使用 <Picture N> 语法，判据不适用）")
+                : "OFF（requirePictureRefs=false）");
         if (!errors.isEmpty()) {
             out.put("errors", errors);
             out.put("why", "分镜前置验收未过（" + errors.size() + " 项）——风险前移：不进 gen");
@@ -148,6 +191,45 @@ public final class StoryboardGate {
         }
         out.put("storyboardStamp", stamp);
         return Capability.ActionResult.pass(out);
+    }
+
+    /**
+     * 手工扫出 visual 里引用的 `<Picture N>` 编号（去重、升序）。
+     * <p>为什么要手扫而不用正则：本文件头已注明"全零正则（本机 JDK 正则不可信）"，
+     * 且这里要的只是 `<Picture ` + 数字 + `>` 这种极简模式，手扫既可靠也更容易说清判定边界。
+     */
+    private static List<Integer> pictureRefs(String visual) {
+        List<Integer> out = new ArrayList<>();
+        if (visual == null || visual.isEmpty()) return out;
+        String low = visual.toLowerCase(java.util.Locale.ROOT);
+        int i = 0;
+        while (true) {
+            int at = low.indexOf("<picture", i);
+            if (at < 0) break;
+            int p = at + "<picture".length();
+            while (p < low.length() && (low.charAt(p) == ' ' || low.charAt(p) == '\t')) p++;
+            int q = p;
+            while (q < low.length() && low.charAt(q) >= '0' && low.charAt(q) <= '9') q++;
+            if (q == p) { i = at + "<picture".length(); continue; }   // `<Picture X>` 无名也没有编号
+            int close = low.indexOf('>', q);
+            if (close < 0) break;
+            try {
+                int n = Integer.parseInt(low.substring(p, q));
+                if (n > 0 && !out.contains(Integer.valueOf(n))) out.add(n);
+            } catch (NumberFormatException ignored) {
+                // 数字过长等非预期输入：不当引用，跳过（不计入缺失判据）
+            }
+            i = close + 1;
+        }
+        out.sort(Integer::compareTo);
+        return out;
+    }
+
+    /** 该 Picture 是否被写成了「起始帧/开局构图」（这一张漏绑最致命，故单独点名）。 */
+    private static boolean isOpeningFrame(String visual, int n) {
+        String low = visual.toLowerCase(java.util.Locale.ROOT);
+        return low.contains("opening composition") || low.contains("起始帧")
+                || low.contains("首帧") || low.contains("first frame");
     }
 
     /** 列目录里的普通文件。IOException 交给调用方转成"查不了"，绝不在这里吞成"缺图"。 */

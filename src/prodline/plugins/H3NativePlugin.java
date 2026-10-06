@@ -3,6 +3,7 @@ package prodline.plugins;
 import prodline.kernel.Capability;
 import prodline.kernel.CapabilityContext;
 import prodline.util.Json;
+import prodline.backend.BackendContracts;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -71,6 +72,9 @@ public final class H3NativePlugin implements Capability {
     @Override public void apply(CapabilityContext ctx) {
         ctx.registerAction("h3native.generate", H3NativePlugin::generate);
         ctx.registerAction("h3native.generateBatch", H3NativePlugin::generateBatch);
+        // ★ 阶段 0（B1）：把 H3 包为首个 VideoBackend Provider，注册进 BackendContracts 注册表。
+        //   不动 generate/generateBatch 的既有行为；仅多一个可插拔后端入口，供 profile 按名选后端。
+        BackendContracts.Registry.registerVideo(new H3VideoBackend());
     }
 
     // ── h3native.generate（单镜，原样保留） ─────────────────────────────────
@@ -97,7 +101,8 @@ public final class H3NativePlugin implements Capability {
         }
         RunOpts opts = new RunOpts(timeout, poll,
                 Json.strOr(args, "outputDir", Json.strOr(args, "comfyuiOutputDir", "")),
-                need, Json.strOr(args, "mainProduct", ""));
+                need, Json.strOr(args, "mainProduct", ""),
+                Json.longOr(args, "zombieSec", 0));
         Map<String, Object> out = new LinkedHashMap<>();
         String err = runOne(url, t, vars, opts, out);
         if (err != null) {
@@ -212,6 +217,13 @@ public final class H3NativePlugin implements Capability {
         List<Object> failed = new ArrayList<>();
         List<Object> skipped = new ArrayList<>();
         List<Object> skippedExisting = new ArrayList<>();
+        // ★ A3（阶段 0）：导演知识模块化 —— 防漂移锁 + 中文电影词汇（opt-in，默认不注入）。
+        //   保持 EP01 现有输出不变；项目侧在 profile 显式开启（useStyleLock/injectVocab）后才注入。
+        boolean useStyleLock = Boolean.parseBoolean(String.valueOf(args.getOrDefault("useStyleLock", "false")));
+        boolean injectVocab = Boolean.parseBoolean(String.valueOf(args.getOrDefault("injectVocab", "false")));
+        String styleLockText = useStyleLock ? loadStyleLock(Json.strOr(args, "styleLockPath", "")) : "";
+        String vocabText = injectVocab ? loadVocab(Json.strOr(args, "vocabPath", ""),
+                Json.strOr(args, "vocabCats", "")) : "";
         // ★ malformed：既不是对象、又没有合法 id 的镜。旧写法 `continue` 一扔了之——
         //   generated/failed/skipped 三个数都不统计它，也不与 shots.size() 对账：
         //   20 镜里混进一个非对象 ⇒ generated=19 failed=0 skipped=0 照样 PASS，成片少一镜无红。
@@ -251,6 +263,8 @@ public final class H3NativePlugin implements Capability {
                 if (visual.contains(ph)) visual = visual.replace(ph, String.valueOf(e.getValue()));
             }
             String prompt = style.isEmpty() ? visual : style + "。" + visual;
+            if (!styleLockText.isEmpty()) prompt = prompt + "，" + styleLockText;
+            if (!vocabText.isEmpty()) prompt = prompt + "，" + vocabText;
 
             // ② 参考图：逐镜硬指定 > 出场角色（按 {key} 判）> 场景 > 兜底
             String shotKey = Json.strOr(shot, "shot_id", String.valueOf(id));
@@ -319,7 +333,8 @@ public final class H3NativePlugin implements Capability {
             // 模板按本轮实际挂几张选：3 张 → 三参考模板；2 张 → 双参考；1 张 → 单参考
             String useText = !propRef2.isEmpty() ? propTplText3
                     : (!propRef.isEmpty() ? propTplText : tplText);
-            RunOpts opts = new RunOpts(timeout, poll, outputDir, need, mainProduct);
+            RunOpts opts = new RunOpts(timeout, poll, outputDir, need, mainProduct,
+                    Json.longOr(args, "zombieSec", 0));
             String err = runOne(url, useText, t, vars, opts, one);
             if (err != null) {
                 one.put("why", err);
@@ -408,7 +423,7 @@ public final class H3NativePlugin implements Capability {
      * @param mainProduct   主产物标识（文件名 / 相对名）；空 = 用 PREFIX 前缀或第一个产物兜底
      */
     private record RunOpts(long timeout, long poll, String outputDir, List<String> requiredVars,
-                           String mainProduct) { }
+                           String mainProduct, long zombieSec) { }
 
     /** 成功返回 null；失败返回原因串。产物写进 out（prompt_id/varsApplied/files）。 */
     private static String runOne(String url, Path tplPath, Map<String, Object> vars,
@@ -574,8 +589,26 @@ public final class H3NativePlugin implements Capability {
             //   其它非 200 / 请求失败连续 N 次即 FAIL，并把状态码与 body 摘要记进 why。
             int badStreak = 0;
             String lastBad = "";
+            long firstPendingTs = 0; // A2 僵尸检测：pid 首次进入 pending（卡等）的时刻
             while (System.currentTimeMillis() - t0 < timeout * 1000) {
                 Thread.sleep(poll * 1000);
+                // ★ A2（阶段 0）：单镜僵尸检测（opt-in，zombieSec>0 才启用，默认 0=关闭）。
+                //   卡在队列 pending 长时间不执行（前序镜卡死占 GPU / ComfyUI 队列堵塞）⇒
+                //   不再死等 timeoutSec，快速失败并点名 prompt_id，便于守护/人工介入。
+                //   巡检粒度 = 轮询间隔 poll（默认 20s，细于规划的 60s），更安全。
+                if (opts.zombieSec() > 0) {
+                    String qs = queueState(url, pid);
+                    if ("pending".equals(qs)) {
+                        if (firstPendingTs == 0) firstPendingTs = System.currentTimeMillis();
+                        if (System.currentTimeMillis() - firstPendingTs > opts.zombieSec() * 1000) {
+                            return "单镜僵尸检测：prompt_id=" + pid + " 已卡在队列等待执行超过 "
+                                    + opts.zombieSec() + "s（疑似前序镜卡死占住 GPU 或 ComfyUI 队列堵塞），"
+                                    + "不再死等 timeoutSec；请排查 ComfyUI 队列与前序卡死任务。";
+                        }
+                    } else {
+                        firstPendingTs = 0; // 进入执行 / 离开队列 ⇒ 不算"卡等"，重置计时
+                    }
+                }
                 HttpResponse<String> r2;
                 try {
                     r2 = client.send(
@@ -711,6 +744,27 @@ public final class H3NativePlugin implements Capability {
         }
     }
 
+    /**
+     * 供同包其它后端适配器（SD 文生图等）复用本插件已验证的单镜执行内核（阶段 0 延伸 · ImageBackend）。
+     *
+     * <p>直接复用 {@link #runOne} 的全部健壮性：JSON 转义、autogrow 展平、旧产物 mtime 守卫、
+     * 单镜僵尸检测、/history 轮询与产物收集（images/video）。SDXL 的 SaveImage 产物走
+     * "images" 收集分支，无 fullpath 时由 outputDir 拼绝对路径，与 H3 的 VHS 分支互补。
+     *
+     * @return runOne 的 out（含 prompt_id / files / fullPaths / mainProductPath / mainProductMtime）
+     * @throws IllegalStateException 执行失败时抛出，原因串与 runOne 一致（便于后端适配器直接 fail）
+     */
+    static Map<String, Object> runWorkflow(String url, String tplText, Path tplPath,
+                                           Map<String, Object> vars, long timeout, long poll,
+                                           String outputDir, List<String> requiredVars,
+                                           String mainProduct, long zombieSec) throws Exception {
+        RunOpts opts = new RunOpts(timeout, poll, outputDir, requiredVars, mainProduct, zombieSec);
+        Map<String, Object> out = new LinkedHashMap<>();
+        String err = runOne(url, tplText, tplPath, vars, opts, out);
+        if (err != null) throw new IllegalStateException(err);
+        return out;
+    }
+
     /** 请求级超时（连接建好之后也要有上限，否则服务端卡住会一直阻塞）。 */
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
 
@@ -720,6 +774,46 @@ public final class H3NativePlugin implements Capability {
         Path p = Path.of(outputDir);
         if (sub != null && !String.valueOf(sub).isEmpty()) p = p.resolve(String.valueOf(sub));
         return p.resolve(String.valueOf(fn)).toString();
+    }
+
+    /**
+     * A2（阶段 0）：查询 ComfyUI /queue，判断某 prompt_id 当前状态：running / pending / gone。
+     * 用于单镜僵尸检测 —— 卡在 pending 长时间不执行 ⇒ 快速失败（不再死等 timeoutSec）。
+     *
+     * <p>fail-closed：任何异常 / 非 200 / 解析失败一律返回 "gone"，交给原有 /history + 404 逻辑裁决，
+     * 绝不在僵尸检测这条支路上"假绿"放行。
+     */
+    private static String queueState(String url, String pid) {
+        try {
+            HttpClient c = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+            HttpResponse<String> r = c.send(
+                    HttpRequest.newBuilder(URI.create(url + "/queue"))
+                            .timeout(HTTP_TIMEOUT).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (r.statusCode() != 200) return "gone";
+            Map<String, Object> q = Json.parseObj(r.body());
+            for (String bucket : new String[]{"queue_running", "queue_pending"}) {
+                Object arr = q.get(bucket);
+                if (!(arr instanceof List)) continue;
+                for (Object item : (List<?>) arr) {
+                    String id = queueItemId(item);
+                    if (pid.equals(id)) return bucket.equals("queue_running") ? "running" : "pending";
+                }
+            }
+            return "gone";
+        } catch (Exception e) {
+            return "gone";
+        }
+    }
+
+    /** 从 /queue 列表项里取出 prompt_id（项形如 [[prompt_id, index], extra]）。 */
+    private static String queueItemId(Object item) {
+        if (item instanceof List<?> l && !l.isEmpty()) {
+            Object first = l.get(0);
+            if (first instanceof List<?> l2 && !l2.isEmpty()) return String.valueOf(l2.get(0));
+            return String.valueOf(first);
+        }
+        return String.valueOf(item);
     }
 
     /**
@@ -795,5 +889,63 @@ public final class H3NativePlugin implements Capability {
 
     private static String clip(String s) {
         return s == null ? "" : (s.length() > 300 ? s.substring(0, 300) + "…" : s);
+    }
+
+    /**
+     * A3（阶段 0）：读取防漂移锁文件（style_lock_zh.txt），返回待注入正向 prompt 的护栏串。
+     * 规则：跳过空行与 `#` 注释行，其余非空行以 "，" 拼接。path 为空或读不到 ⇒ 返回空（不注入、不报错）。
+     * fail-soft：知识文件缺失不影响出片，只是少一道护栏。
+     */
+    private static String loadStyleLock(String path) {
+        if (path == null || path.isEmpty()) return "";
+        Path p = Path.of(path);
+        if (!Files.isRegularFile(p)) return "";
+        try {
+            StringBuilder b = new StringBuilder();
+            for (String line : Files.readAllLines(p, StandardCharsets.UTF_8)) {
+                String t = line.trim();
+                if (t.isEmpty() || t.startsWith("#")) continue;
+                if (b.length() > 0) b.append("，");
+                b.append(t);
+            }
+            return b.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * A3（阶段 0）：读取中文电影词汇库（cinema_vocab_zh.txt），按逗号分隔的类别名抽取术语注入。
+     * 文件格式：`# 类别` 标题行 + `术语|说明` 条目行；只抽 cats 指定类别下的"术语"部分。
+     * cats 为空 ⇒ 不抽任何类别（返回空）；path 读不到 ⇒ 返回空（fail-soft）。
+     */
+    private static String loadVocab(String path, String cats) {
+        if (path == null || path.isEmpty() || cats == null || cats.isEmpty()) return "";
+        Path p = Path.of(path);
+        if (!Files.isRegularFile(p)) return "";
+        java.util.LinkedHashSet<String> want = new java.util.LinkedHashSet<>();
+        for (String c : cats.split("[,，]")) {
+            String t = c.trim();
+            if (!t.isEmpty()) want.add(t);
+        }
+        if (want.isEmpty()) return "";
+        try {
+            StringBuilder b = new StringBuilder();
+            String cur = null;
+            for (String line : Files.readAllLines(p, StandardCharsets.UTF_8)) {
+                String t = line.trim();
+                if (t.startsWith("#")) { cur = t.substring(1).trim(); continue; }
+                if (t.isEmpty()) continue;
+                if (cur == null || !want.contains(cur)) continue;
+                int bar = t.indexOf('|');
+                String term = (bar >= 0 ? t.substring(0, bar) : t).trim();
+                if (term.isEmpty()) continue;
+                if (b.length() > 0) b.append("，");
+                b.append(term);
+            }
+            return b.toString();
+        } catch (Exception e) {
+            return "";
+        }
     }
 }

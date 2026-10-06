@@ -11,6 +11,7 @@ import prodline.plugins.ExecPlugin;
 import prodline.plugins.GatesPlugin;
 import prodline.plugins.H3NativePlugin;
 import prodline.plugins.LedgerPlugin;
+import prodline.plugins.SDTxt2ImgPlugin;
 import prodline.plugins.ScaffoldPlugin;
 import prodline.plugins.StandardFlowPlugin;
 import prodline.plugins.VoicePlugin;
@@ -148,6 +149,10 @@ public final class Main {
                 new EditPlugin(),
                 new TomatoPlugin(),
                 new H3NativePlugin(),
+                // 2026-10-06 补装配：SDXL／FLUX 文生图（角色定妆／场景／道具）。
+                // 本类自「阶段 0 延伸」起就已存在，却始终没进这份清单 ——
+                // 症状正是上面注释里那类坑：sd.txt2img 不在 action 表里，flow 调不到、还不报错。
+                new SDTxt2ImgPlugin(),
                 new ScaffoldPlugin(),
                 new VoicePlugin(),
                 new SubtitlePlugin(),
@@ -618,14 +623,22 @@ public final class Main {
         String root = argValue(a, "--projectRoot");
         String slug = argValue(a, "--slug");
         String repo = argValue(a, "--repo");
-        if (root == null || slug == null) {
-            System.err.println("用法: init --projectRoot <项目根> --slug <ascii名> --repo <守护启动器仓库目录>");
+        String python = argValue(a, "--python");
+        if (root == null || slug == null || repo == null) {
+            System.err.println("用法: init --projectRoot <项目根> --slug <ascii名> --repo <守护启动器仓库目录>"
+                    + " [--python <python.exe 绝对路径 —— 给了才生成巡检任务安装脚本>]");
             return 2;
         }
         var r1 = prodline.plugins.ScaffoldPlugin.dirs(Map.of("projectRoot", root));
         System.out.println("── 目录树: " + r1.status());
-        var r2 = prodline.plugins.ScaffoldPlugin.keeper(Map.of("projectRoot", root, "repo", repo, "slug", slug));
-        System.out.println("── 守护三件套: " + r2.status());
+        // python 路径由调用方注入：协议面零盘符，引擎不硬编码机器路径（T20 机判）
+        var kargs = new java.util.LinkedHashMap<String, Object>();
+        kargs.put("projectRoot", root);
+        kargs.put("repo", repo);
+        kargs.put("slug", slug);
+        kargs.put("python", python == null ? "" : python);
+        var r2 = prodline.plugins.ScaffoldPlugin.keeper(kargs);
+        System.out.println("── 守护件: " + r2.status());
         for (var e : r2.data().entrySet()) System.out.println("    " + e.getKey() + " = " + e.getValue());
         return Capability.ActionResult.PASS.equals(r1.status()) && Capability.ActionResult.PASS.equals(r2.status()) ? 0 : 1;
     }

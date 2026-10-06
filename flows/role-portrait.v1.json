@@ -1,0 +1,47 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）：角色定妆照出图链。项目只能『引用』这条流并填 paths，不得改写结构。",
+ "name": "role-portrait",
+ "version": "v1",
+ "title": "角色定妆链：输出目录检查 → SDXL 文生图（单张）",
+ "required": [
+   "creative",
+   "portrait"
+ ],
+ "extendAllow": [],
+ "stages": [
+   {
+     "id": "creative",
+     "action": "gates.requires",
+     "args": {
+       "requires": [
+         "@paths.outputDir"
+       ]
+     },
+     "_note": "出图前置：输出目录必须已存在——缺即拒跑（风险前移，不烧卡）",
+     "waits": []
+   },
+   {
+     "id": "portrait",
+     "action": "sd.txt2img",
+     "args": {
+       "comfyUrl": "@paths.comfyuiUrl",
+       "templatePath": "@paths.imageTemplate",
+       "outputDir": "@paths.outputDir",
+       "prompt": "@paths.prompt",
+       "negative": "@paths.negative",
+       "ckpt": "@paths.ckpt",
+       "width": "@paths.width",
+       "height": "@paths.height",
+       "seed": "@paths.seed",
+       "steps": "@paths.steps",
+       "cfg": "@paths.cfg",
+       "prefix": "@paths.prefix"
+     },
+     "_note": "单张角色定妆照。★ 与视频产线共享同一块 12GB 显卡，必须串行：视频批次跑完再出图，否则 OOM 抢显存。批量出图＝项目侧换 paths.prompt 重复调用本流（一条流出一张）。",
+     "waits": [
+       "stage.creative.done"
+     ]
+   }
+ ]
+}

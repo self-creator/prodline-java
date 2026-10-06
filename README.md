@@ -179,7 +179,7 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 | 门禁 | action | 拦什么 | 时机 |
 | --- | --- | --- | --- |
 | 前置 | gates.requires | 创意内容包存在性（缺哪项列哪项） | 工作流第一段 |
-| G0 | gates.storyboard | 锚点/visualBasis/角色卡·场景库缺图 | gen 之前（不烧卡先拦） |
+| G0 | gates.storyboard | 锚点/visualBasis/角色卡·场景库缺图/**参考图槽位齐备** | gen 之前（不烧卡先拦） |
 | G1 | gates.shotDurations | 逐镜实测时长落台账（缺镜文件 FAIL） | gen 后 |
 | G4 | gates.referenceGraph | 引用合法性（重复 id/悬空角色/越镜/未声明场景） | gen 后 |
 | G2 | gates.audioSegments | 音段数量/新旧/未打标残留 | audio 后 |
@@ -187,6 +187,16 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 | 小说 | tomato.* | 字数/污染/钩子/日额度/UAT 复检 | 写作链 |
 
 G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路：gen 吃的分镜必须和验收时一致。
+
+### G0 第 ⑤ 判据：参考图槽位齐备（2026-10-06 加）
+
+**拦什么**：visual 里引用的每个 `<Picture N>`，必须逐张有对应的绑定参考图（`refs_all` 按序对应 Picture 1..N）。缺一张即 FAIL，并点名缺的是第几张；若缺的那个号被写成了「起始帧/开局构图」（`opening composition` / 起始帧 / 首帧），报错里单独标 `(起始帧)`。编号不连续（如 `Picture 1,3`）也 FAIL——对不上位等于绑错图。
+
+**为什么必须拦**：2026-10-06 天师预告片 EP000，12 镜提示词全部引用 `<Picture 2>`（＝起始帧构图），但每镜只绑了 1 张角色定妆照。ComfyUI **照常出片、返回 success**，prodline 全链 PASS ⇒ 一张参考图静默丢失，直到跑完来抽帧验收才发现开局构图无人约束。这是个"命令成功但那件事没发生"的坑，与 H3NativePlugin 的 need-list 同源思路：**有意使用的槽位缺一即 FAIL**，不许塌缩成 WARN（WARN 会被读成"检过、有点小问题"，而真实情况是"根本没绑"）。
+
+**怎么过**（二选一）：① 把缺的那张图补进 `refs_all`（起始帧需先产出冻结关键帧）；② 明确不用该 Picture 时，删掉提示词里对它的引用（不留悬空引用）。`requirePictureRefs: false` 可关，但**不建议**——关了就退回静默丢图。
+
+> ⚠ 门禁只覆盖**调用 `gates.storyboard` 的工作流**。当前 `drama-episode/v1` 与 `drama-episode-voice/v1` 带了它，`drama-episode-refs/v1`（多参考图出片用的正是它）**尚未挂载**——这正是上面那次事故的另一半成因。
 
 ## 扩展规则（加新能力怎么走）
 
@@ -200,9 +210,32 @@ G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路
 
 | 杠杆 | 在哪 | 用法 |
 | --- | --- | --- |
-| H3 模型全量驻留内存 | **h3native** | ComfyUI 启动参数带 `--disable-mmap`（权重不走 mmap 惰性加载，**全量进 RAM**）＋`--lowvram`（显存小时按层进显存）。64G 内存下模型常驻、多次生成免重复加载；ComfyUI 自带的模型缓存保持默认开，**勿加** `--cache-none` |
+| H3 模型全量驻留内存 | **h3native** | ComfyUI 启动参数 **`--disable-mmap`**（权重不走 mmap 惰性加载，**全量进 RAM**）＋**`--disable-fast-disk`**＋**`--high-ram`**。三者必须同时给，缺 `--disable-fast-disk` 则杠杆失效（见下方实测）。ComfyUI 自带的模型缓存保持默认开，**勿加** `--cache-none` |
 | 超分 tile 旋钮（内存峰值换速度） | **upscale.postprocess**（trailer 流） | tile 越大内存峰值越高、越快。项目侧 `flow.args` 覆盖，不动标准流默认值：`"flow": { "name": "trailer", "args": { "postprocess": { "tile": "768" } } }`；出厂默认 384（保守值），64G 内存建议 512–768 |
 | 多服务同时常驻 | **queue / infra** | 64G 内存足够 ComfyUI＋配音＋口型等服务同时常驻（免交叉重载）：`infra.status` 体检、`queue.run` 串行排产让 GPU 不留空档 |
+
+### 为什么是这三个参数（源码实证，勿凭记忆增减）
+
+| 参数 | 默认 | 为什么必须显式给 | 源码依据 |
+| --- | --- | --- | --- |
+| `--disable-mmap` | **关**（即默认在走 mmap 惰性映射） | 不给则 safetensors 按 mmap 按需换页，权重不全量进 RAM | `comfy/cli_args.py:208` + `comfy/utils.py:42,174` |
+| `--disable-fast-disk` | **自动判定**（本机 NVMe 判为 True） | ⚠ **最容易漏的一项**：不显式关，ComfyUI 会把不是 altreator 快的盘当成"可以直接卸载的落点"，`ops.py` 因此**跳过 `pin_memory` 分支** → 权重走 disk-backed offload，64G 内存等于没用上 | `comfy/storage.py:104-111`（自动探测） + `comfy/ops.py:232` |
+| `--high-ram` | 关 | 让 `ops.py` 走 `pin_memory` 分支、允许用更多 RAM／页文件 | `comfy/cli_args.py:144` + `comfy/ops.py:232` |
+| `--lowvram` | 关 | **加了没用，不要加**：dynamic vram 默认已启用，此时该参数被显式忽略 | `comfy/cli_args.py:170` help 原文 + `:318 enables_dynamic_vram()` |
+| `--cache-none` | 关 | **勿加**：关掉模型缓存后每次重出都会重新加载权重 | 本表首行 |
+
+**实测（2026-10-06，天师预告片 EP000 / RTX 3060 12G + 64G DDR4）**：只加 `--disable-mmap` 时，`Model storage policy` 仍打出 `fast_disk=True`、ComfyUI 进程驻留仅 **28.5 GB**；补上 `--disable-fast-disk --high-ram` 后，`fast_disk=**False**`、驻留升至 **42.9 GB**（+14.4 GB，H3 全链权重基本全部常驻）。该次 768×1344/124 帧单镜约 17 分钟。
+
+参考启动式（仍须 ffmpeg8-shared 在 PATH，否则 torchcodec 找不到 DLL）：
+
+```
+cd <ComfyUI 安装目录>
+set PATH=<ffmpeg8-shared 解压目录>\bin;%PATH%
+set KMP_DUPLICATE_LIB_OK=TRUE
+python main.py --windows-standalone-build --disable-metadata --disable-mmap --disable-fast-disk --high-ram
+```
+
+> ⚠ 改的是**共用常驻服务**的启动参数：动之前确认 GPU 上没有别的项目在跑出片，改完用 `prodline doctor --profile <p>` 复核 `comfyui OK HTTP 200`。
 
 ## 已知边界
 

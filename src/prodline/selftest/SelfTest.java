@@ -43,7 +43,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 133;   // 改断言后按输出提示同步改（T47 新增 5 条）
+    private static final int EXPECTED_CHECKS = 134;   // 改断言后按输出提示同步改（T17 参考图槽位新增 1 条）
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -740,9 +740,30 @@ public final class SelfTest {
         var r4 = prodline.plugins.StoryboardGate.check(Map.of("storyboard", sb.toString()));
         boolean anchorFail = Capability.ActionResult.FAIL.equals(r4.status())
                 && String.valueOf(r4.data().get("errors")).contains("角色锚点为空");
+        // ⑤ 参考图槽位齐备（2026-10-06 天师预告片：12 镜全部引用 <Picture 2>=起始帧却只绑 1 张图，
+        //    ComfyUI 照常 success ⇒ 参考图静默丢失）。守卫不能恒真：补齐后必须转 PASS。
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\"},\"scenes\":[\"SC-001\"],"
+            + "\"shots\":[{\"id\":1,\"visual\":\"<Picture 1> is the man. <Picture 2> is the opening composition of this shot.\","
+            + "\"frames\":96,\"visualBasis\":\"x\",\"refs_all\":[\"a.png\"]}]}");
+        var r5 = prodline.plugins.StoryboardGate.check(Map.of(
+                "storyboard", sb.toString(), "charsDir", cards.toString(),
+                "scenesDir", scenes.toString(), "requireVisualBasis", true));
+        boolean picFail = Capability.ActionResult.FAIL.equals(r5.status())
+                && String.valueOf(r5.data().get("errors")).contains("缺参考图绑定")
+                && String.valueOf(r5.data().get("errors")).contains("Picture 2(起始帧)");
+        Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\"},\"scenes\":[\"SC-001\"],"
+            + "\"shots\":[{\"id\":1,\"visual\":\"<Picture 1> is the man. <Picture 2> is the opening composition of this shot.\","
+            + "\"frames\":96,\"visualBasis\":\"x\",\"refs_all\":[\"a.png\",\"b.png\"]}]}");
+        var r6 = prodline.plugins.StoryboardGate.check(Map.of(
+                "storyboard", sb.toString(), "charsDir", cards.toString(),
+                "scenesDir", scenes.toString(), "requireVisualBasis", true));
+        boolean picPass = Capability.ActionResult.PASS.equals(r6.status());
         check("T17 G0分镜前置: 全合格PASS/缺visualBasis/角色卡缺图/空锚点 均FAIL",
                 ok && basisFail && assetFail && anchorFail,
                 "r1=" + r1.status() + " r2=" + r2.status() + " r3=" + r3.status() + " r4=" + r4.status());
+        check("T17 参考图槽位: <Picture N> 缺绑 FAIL（点名起始帧）/ 补齐 PASS",
+                picFail && picPass,
+                "r5=" + r5.status() + r5.data() + " r6=" + r6.status() + r6.data());
     }
 
     // ── T18 tomato 番茄平台小说门禁 ─────────────────────────────────────────

@@ -360,7 +360,15 @@ public final class Json {
     }
     public static long longOr(Map<String, Object> m, String k, long d) {
         Object v = m.get(k);
-        return v instanceof Number ? ((Number) v).longValue() : d;
+        if (v instanceof Number n) return n.longValue();
+        // ★ 数字字符串也要认（2026-10-06 白狐出图事故）：@paths.xxx 引用经 WorkflowEngine.substString
+        //   子串替换后**一律变 String**（flow 里 "steps": "@paths.steps" → args.steps = "20"），
+        //   旧实现只认 Number → 静默回落默认值：steps 永远=30、seed 永远=0，profile 写什么都不生效。
+        //   width/height 因默认值恰好等于常用 768×1344 而从未暴露。dry-run 也查不出（绑定齐全，值是错的）。
+        if (v instanceof String s) {
+            try { return Long.parseLong(s.trim()); } catch (NumberFormatException ignore) { /* 非数字 → 默认 */ }
+        }
+        return d;
     }
     public static boolean boolOr(Map<String, Object> m, String k, boolean d) {
         Object v = m.get(k);

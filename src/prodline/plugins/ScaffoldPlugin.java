@@ -18,7 +18,9 @@ import java.util.Map;
 /**
  * 新项目脚手架（62号《项目目录约定》+ 守护协议 §一 的通用实现）：
  *   scaffold.dirs    —— 生成标准验收目录树（幂等：已存在跳过）
- *   scaffold.keeper  —— 生成守护三件套：项目 keeper + boot.json + ASCII 启动器 + 字节级副本
+ *   scaffold.keeper  —— 生成守护件：项目 keeper + boot.json + ASCII 启动器 + **两对**字节级副本
+ *                       （boot.py↔boot_launcher_replica.py、{slug}_boot.py↔{slug}_boot_replica.py）
+ *                       + 巡检任务安装脚本 install_task_{slug}.cmd（只生成，不代为安装）
  *
  * 一条命令接入新项目：prodline init --projectRoot <根> --slug <ascii名>
  * 纪律：slug 必须纯 ASCII（schtasks /TR GBK 坑）；生成物重复执行=覆盖（它们是生成物，
@@ -118,23 +120,69 @@ public final class ScaffoldPlugin implements Capability {
             return Capability.ActionResult.fail(Map.of("why", "副本复制失败: " + e));
         }
         d.put("replica", replica.toString());
+
+        // ④ boot.py 的副本（keeper 的 REPLICAS 里还有这一对）
+        //    漏了它 → 新项目 init 完第一次 --status 就报"副本不一致（恢复凭据失效）"rc=1：
+        //    模板声明了两对副本，代码却只复制了一对。boot.py 是"真身"，必须在仓库里存在。
+        Path bootReal = repo.resolve("boot.py");
+        Path bootReplica = root.resolve("产线/boot_launcher_replica.py");
+        try {
+            if (!Files.isRegularFile(bootReal)) {
+                return Capability.ActionResult.fail(Map.of("why",
+                        "仓库缺少 boot.py（keeper 的恢复凭据要它）: " + bootReal));
+            }
+            Files.copy(bootReal, bootReplica, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "boot.py 副本复制失败: " + e));
+        }
+        d.put("bootReplica", bootReplica.toString());
+
+        // ⑤ 巡检任务安装脚本（README「新项目接入」承诺可"双击装巡检任务"的落点）
+        //    放仓库侧（纯 ASCII 路径）：schtasks /TR 经 ANSI 代码页解析，中文路径必被截断；
+        //    本脚本内只出现 ASCII（python 与 repo 路径），项目中文根由 {slug}_boot.py 里的 PRODLINE_PROJECT 注入。
+        //    python 绝对路径必须由调用方给出——协议面零盘符（引擎代码不许硬编码机器路径，T20 机判会红），
+        //    且计划任务的运行环境没有 PATH 可依赖，所以宁可不生成也不猜。
+        String pythonArg = Json.strOr(args, "python", "");
+        Path installCmd = repo.resolve("install_task_" + slug + ".cmd");
+        boolean withTaskCmd = pythonArg != null && !pythonArg.isBlank();
+        if (withTaskCmd) {
+            String taskName = slug.substring(0, 1).toUpperCase() + slug.substring(1) + "_Keeper";
+            String cmdText = "@echo off\r\n"
+                    + "rem " + slug + " keeper scheduled task (10-min patrol). ASCII-only /TR (GBK trap).\r\n"
+                    + "rem Run once, by hand, as the logged-in user. Requires the python path below to exist.\r\n"
+                    + "schtasks /Create /F /TN \"" + taskName + "\" /SC MINUTE /MO 10 /TR \""
+                    + pythonArg.replace("\\", "/") + " "
+                    + repo.toString().replace("\\", "/") + "/" + slug + "_boot.py --ensure\"\r\n"
+                    + "schtasks /Query /TN \"" + taskName + "\"\r\n"
+                    + "pause\r\n";
+            writeGenerated(installCmd, cmdText, d, "installTask");
+            d.put("taskName", taskName);
+        } else {
+            d.put("installTask", null);
+            d.put("installTaskHint", "未给 --python → 未生成巡检任务脚本（计划任务环境无 PATH，不猜路径）；"
+                    + "带 --python <python.exe 绝对路径> 重跑 init 即可生成 install_task_" + slug + ".cmd");
+        }
+
         // 副本一致性是**恢复凭据**：不一致时 keeper 的 --status 会报"副本不一致"并 rc=1。
         // 旧实现只是把布尔塞进数据、PASS 不看它 ⇒ 副本字节不同也照旧返回 0（自报 md5 却没人判）；
         // 且两边都读不到时 ""=="" → "md5一致": true（假绿）。现在：读不到=null → FAIL，不一致 → FAIL。
-        String ml = md5(launcher);
-        String mr = md5(replica);
-        if (ml == null || mr == null) {
-            d.put("md5一致", null);
-            d.put("why", "副本一致性**无法判定**（md5 读文件失败）: " + (ml == null ? launcher : replica));
-            return Capability.ActionResult.fail(d);
-        }
-        boolean same = ml.equals(mr);
+        // 两对都要判（boot.py 那对曾整个漏掉复制，只判一对正是它漏网的原因）。
+        List<String> mismatch = new ArrayList<>();
+        String ml = md5(launcher), mr = md5(replica);
+        if (ml == null || mr == null) mismatch.add(launcher + " <> " + replica + "（md5 读文件失败）");
+        else if (!ml.equals(mr)) mismatch.add(launcher + " <> " + replica);
+        String bl = md5(bootReal), br = md5(bootReplica);
+        if (bl == null || br == null) mismatch.add(bootReal + " <> " + bootReplica + "（md5 读文件失败）");
+        else if (!bl.equals(br)) mismatch.add(bootReal + " <> " + bootReplica);
+        boolean same = mismatch.isEmpty();
         d.put("md5一致", same);
         if (!same) {
-            d.put("why", "副本字节不一致（恢复凭据失效，keeper --status 会 rc=1）: " + launcher + " <> " + replica);
+            d.put("why", "副本字节不一致（恢复凭据失效，keeper --status 会 rc=1）: " + String.join("; ", mismatch));
             return Capability.ActionResult.fail(d);
         }
-        d.put("next", "双击/执行 install_task_" + slug + ".cmd 装计划任务（10 分钟巡检）");
+        d.put("next", withTaskCmd
+                ? "人工双击/执行 " + installCmd + " 装计划任务（10 分钟巡检）；装前先盘点是否已有旧守护"
+                : "未生成 install_task_" + slug + ".cmd（需带 --python 重跑 init）；守护副本已全部就绪");
         return Capability.ActionResult.pass(d);
     }
 
