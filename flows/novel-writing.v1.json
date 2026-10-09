@@ -1,0 +1,133 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）：『模块一 创意→小说』。从创意文档出发，大纲机器自检→人工签核→逐章成稿→平台三道门禁（字数/污染/钩子）→收官产出章节事件图谱（模块二的交接物）。项目只能引用本流并填 paths，不得改写结构。与 novel-plan.v1 的关系：novel-plan 只覆盖大纲卡点，本流是它的全量版（大纲→成书）；两流不得同时挂在同一 profile。",
+ "name": "novel-writing",
+ "version": "v1",
+ "title": "创意→小说全链：创意包→大纲自检→人工签核→成稿→字数/污染/钩子门禁→事件图谱收官（交接模块二）",
+ "required": [
+  "creative",
+  "outline",
+  "approval",
+  "chapters",
+  "pollution",
+  "hook",
+  "events"
+ ],
+ "extendAllow": [
+  "uat"
+ ],
+ "stages": [
+  {
+   "id": "creative",
+   "action": "gates.requires",
+   "args": {
+    "requires": [
+     "@paths.premise"
+    ]
+   },
+   "_note": "创意内容包存在性：模块一从『创意』起步——premise 指向创意/题材设定文档（含题材、主线一句话、主角设定、爽点结构）。缺文件即拒跑：没有创意锚点，大纲和正文都是无根之木。",
+   "waits": []
+  },
+  {
+   "id": "outline",
+   "action": "gates.outline",
+   "args": {
+    "outline": "@paths.outline",
+    "minChars": 800,
+    "requiredSections": [
+     "一句话",
+     "主线",
+     "人物",
+     "钩子",
+     "分集"
+    ]
+   },
+   "_note": "大纲机器自检（与 novel-plan.v1 同口径）：文件存在 + 中文字数达标 + 必备小节关键词齐全。⚠ 数字与数组参数必须写字面量（引擎 @@paths 深替换只对字符串生效），项目侧可在 flow.args.outline 覆盖。",
+   "waits": [
+    "stage.creative.done"
+   ]
+  },
+  {
+   "id": "approval",
+   "action": "gates.approval",
+   "args": {
+    "approvalFile": "@paths.approvalFile",
+    "subject": "@paths.outline",
+    "requireItems": [
+     "主线立得住",
+     "人物动机成立",
+     "钩子达标",
+     "分集节奏合规",
+     "爽点密度达标",
+     "合规通过",
+     "可拍性评估"
+    ],
+    "allowStates": [
+     "APPROVED"
+    ]
+   },
+   "_note": "人工签核（两段式卡点的『拦人没看的』半边）：验收单指纹绑定——审完再改大纲，凭据立刻失效必须重审。未签核流程停在这里，下游任何产出都不许开工。",
+   "waits": [
+    "stage.outline.done"
+   ]
+  },
+  {
+   "id": "chapters",
+   "action": "tomato.wordCount",
+   "args": {
+    "textDir": "@paths.textDir",
+    "minChars": 2200
+   },
+   "_note": "成稿字数门禁：逐章字数 + 章号解析 + 重章/目录镜像检测。minChars 为平台标准口径（2200），项目侧可在 flow.args.chapters 里覆盖（hardMin/hardMax 同理，均为字面量）。",
+   "waits": [
+    "stage.approval.done"
+   ]
+  },
+  {
+   "id": "pollution",
+   "action": "tomato.pollution",
+   "args": {
+    "textDir": "@paths.textDir"
+   },
+   "_note": "叙述层污染门禁：叙述者禁呼名（spokenForbidden 由项目侧经 flow.args.pollution 提供）、术语泄漏、对读者喊话、半角引号。命中即 FAIL。",
+   "waits": [
+    "stage.chapters.done"
+   ]
+  },
+  {
+   "id": "hook",
+   "action": "tomato.chapterHook",
+   "args": {
+    "textDir": "@paths.textDir",
+    "requireHook": true
+   },
+   "_note": "章末钩子门禁（启发式）：末行过长且无疑问/感叹/省略/破折/引语即判疑似无钩子。本流默认 requireHook=true（WARN 会被读成『检过』，软指标在标准流里必须硬化）；启发式误判的项目可在 flow.args.hook.requireHook=false 显式降级（留痕）。",
+   "waits": [
+    "stage.pollution.done"
+   ]
+  },
+  {
+   "id": "events",
+   "action": "gates.eventGraph",
+   "args": {
+    "eventsFile": "@paths.novelEvents"
+   },
+   "_note": "收官产出：章节事件图谱（借鉴 Toonflow——改编按事件调上下文，不重读长文本）。校验 @@paths.novelEvents 结构：events 非空 / id 唯一 / chapter 为正整数。这份图谱是模块二（novel-adapt.v1）的必填交接物——没有事件图谱，改编就退回『人工重读全书』。",
+   "waits": [
+    "stage.hook.done"
+   ]
+  },
+  {
+   "id": "uat",
+   "action": "tomato.uat",
+   "args": {
+    "uatDir": "@paths.uatDir",
+    "textDir": "@paths.textDir"
+   },
+   "_note": "可选扩展（借鉴 Toonflow reviewer 回路的小说侧形态）：UAT 必检——无在位且不过期的专家复检报告不许交付。三道判据全 fail-closed：报告在位/正文改过即过期/结论为放行。",
+   "waits": [
+    "stage.hook.done"
+   ]
+  }
+ ]
+}

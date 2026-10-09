@@ -8,7 +8,7 @@
 
 | 特性 | 说明 |
 | --- | --- |
-| 能力插件化 | 24 个插件、91 个 action，一个能力一个类，互不影响；`prodline list` 一眼看全 |
+| 能力插件化 | 25 个插件、97 个 action，一个能力一个类，互不影响；`prodline list` 一眼看全 |
 | 标准编排资产 | 工作流结构（stage DAG）在 `flows/*.json`，受仓库管控；项目 profile 只声明「用哪条流」＋填路径参数 |
 | 事件驱动 | 每个 stage 通过后发 `stage.<id>.done`（失败发 `.failed`），下游写 `waits` 即被唤醒，无硬编码顺序 |
 | 门禁体系 | G0–G4 成片门禁＋番茄小说门禁＋质检/擦字/水印等门禁族，全部可单测 |
@@ -96,6 +96,11 @@ prodline board  --profile <p.json> --runDir <runsDir>/<runId>   # HTML 看板（
 | `drama-episode/v1` | EdgeTTS 混音、无字幕 | creative → g0 → gen → g1 → audio → g2 → final → g3 | g4 / archive / archive_audio |
 | `drama-episode-voice/v1` | 音色合成＋字幕对齐 | creative → g0 → gen → g1 → voice_synth → voice_mix → g2 → final → subtitle_build → subtitle_burn → g3 | lipsync 三阶段 / g4 / archive / archive_audio |
 | `trailer/v1` | 预告片/短片：超分 → 空放大验收 → 装配 → 伪字扫描 | creative → postprocess → srcheck → assemble → textcheck | — |
+| `novel-plan/v1` | 大纲阶段（剧本/小说）：**机器自检 → 人工签核**，未签核即卡住 | outline → approval | archive |
+| `novel-writing/v1` | **模块一 创意→小说**：创意包→大纲→签核→成稿→字数/污染/钩子门禁→收官产出**章节事件图谱**（模块二交接物） | creative → outline → approval → chapters → pollution → hook → events | uat |
+| `novel-adapt/v1` | **模块二 小说→成片**（单集）：事件图谱交接→**分镜事件溯源核验**（每镜 events 必须落图内）→出片→混音→装配→成片门禁 | source → graph → g0 → gen → g1 → audio → g2 → final → g3 | review（reviewer 回路：成片指纹签核）/ g4 / archive / archive_audio |
+
+> **双模块契约**（2026-10-09，借鉴 Toonflow 章节事件图谱）：模块一收官产出 `novel-events.json`（gates.eventGraph 校验结构），模块二开工必验分镜溯源——每镜 `events` 引用必须落在图谱内，「改编自哪段」由机器可查的证据链代替口说；分集地图模式（episodePlan）下每个事件要么分给某集、要么显式 drop，悬空即 FAIL。
 
 - `flows/_deprecated/` 是历史存档：不参与 `prodline flows` 列出与选用。
 - 口型三阶段（lipsync_plan/batch/merge）默认不在结构里：要上口型的项目显式补进 stages（带真实 shots），并把 `final.clipsDir` 改指向口型合并产物（转义写法见流内备注）。
@@ -145,7 +150,7 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 
 以子进程拉起 `run --continue`，按决策表自动处理：完成→收工；门禁红灯→转人工（重启不解决输入问题）；配置/用法错误→放弃；崩溃/锁占用→间隔后自动重启（有额度上限）。设计参照（GitHub 调研，2026-10-04 查证）：conductor-oss（32.2k★，Apache-2.0，持久化编排：状态在盘上、进程可丢弃）、PowerJob（7.8k★，Apache-2.0，DAG 失败节点重跑）、xxl-job（30.6k★，GPL-3.0，心跳/故障转移思想参考、代码不可采）。
 
-## 能力插件一览（24 插件 / 91 action）
+## 能力插件一览（25 插件 / 97 action）
 
 | 插件 | action | 用途 |
 | --- | --- | --- |
@@ -153,7 +158,7 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 | exec | exec.run | 通用命令执行，工作流接外部命令的官方出口 |
 | v41 | gen / audio / final | 现有 Python 产线的子进程包装（只包装不改动，跑前探活 ComfyUI） |
 | h3native | generate / generateBatch | ⚡大内存杠杆：H3 原生 ComfyUI 出片（权重全量驻 RAM）——模板变量替换 → 提交 → 轮询收产物（单段/批量） |
-| gates | 19 个 | G0–G4 门禁＋创意包/文风/一致性/交付等门禁族 |
+| gates | 23 个 | G0–G4 门禁＋创意包/文风/一致性/交付/大纲/审批/**事件图谱**等门禁族 |
 | edit | validateEdl / assemble / manifest | 剪辑单校验（没用的镜头必须交代）、重编码拼接＋混音、清单 |
 | tomato | wordCount / pollution / chapterHook / dailyQuota / uat / knowledge / tool | 番茄平台小说门禁＋专家知识库＋诊断脚本白名单调用 |
 | scaffold | dirs / keeper | 新项目目录树＋守护三件套（`prodline init` 的实现） |
@@ -184,7 +189,15 @@ prodline watch --profile <p.json> [--maxRestarts 3] [--intervalSec 30]
 | G4 | gates.referenceGraph | 引用合法性（重复 id/悬空角色/越镜/未声明场景） | gen 后 |
 | G2 | gates.audioSegments | 音段数量/新旧/未打标残留 | audio 后 |
 | G3 | gates.final | 音画差/分辨率/字幕/素材版本戳/whisper | 交付前 |
+| 参考图专项 | gates.pictureRefs | 同上第 ⑤ 判据单跑一次（只吃 storyboard，不要求角色卡/场景库目录与 visualBasis） | gen 之前（refs 出片流专用） |
 | 小说 | tomato.* | 字数/污染/钩子/日额度/UAT 复检 | 写作链 |
+| 大纲 | gates.outline | 大纲文件缺失/中文字数不足/必备小节（一句话·主线·人物·钩子·分集）缺失 | 大纲成稿后、人工审核前 |
+| **人工审核** | gates.approval | 未提交验收单（流程卡住等签核）/ state≠APPROVED / reviewer 为空 / **★验收后对象又被改过（指纹不符）** / 勾选项未打满 | 每次进下游生产前 |
+
+> **两段式卡点（2026-10-08 加）**：机器门禁拦「机器做错的」，人工门禁拦「人没看的」，二者不可互相替代。
+> `gates.approval` 的实质是**指纹绑定**：验收单里记着被审文件的 SHA-256，人审完再随手改一版，凭据立刻失效、必须重审——
+> 否则就会出现「审的是 A，跑的是 B，台账全绿」这种最贵的假绿。
+> 标准流 `novel-plan/v1` 把它们固定成 `outline → approval` 两个必经阶段，下游 stage `waits: stage.approval.done` 即可锁死全链。
 
 G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路：gen 吃的分镜必须和验收时一致。
 
@@ -196,7 +209,15 @@ G0 输出 `storyboardStamp`（分镜 md5），与 G3 素材版本戳同一思路
 
 **怎么过**（二选一）：① 把缺的那张图补进 `refs_all`（起始帧需先产出冻结关键帧）；② 明确不用该 Picture 时，删掉提示词里对它的引用（不留悬空引用）。`requirePictureRefs: false` 可关，但**不建议**——关了就退回静默丢图。
 
-> ⚠ 门禁只覆盖**调用 `gates.storyboard` 的工作流**。当前 `drama-episode/v1` 与 `drama-episode-voice/v1` 带了它，`drama-episode-refs/v1`（多参考图出片用的正是它）**尚未挂载**——这正是上面那次事故的另一半成因。
+### 参考图出片流 `drama-episode-refs/v1` 已挂 `g0 = gates.pictureRefs`（2026-10-06 落地）
+
+事故的另一半已补：这条多参考图出片链原先只有 `creative`（素材存在性）＋ `gen`，**storyboard 零门禁**，上述 EP000 事故正是从这条路走出去的。现已加必经阶段 `g0 = gates.pictureRefs`（已进 `required`，`gen` 改等 `stage.g0.done`）。
+
+**为什么不直接挂完整的 `gates.storyboard`**：完整 G0 还要求 `charsDir`/`scenesDir` 路径绑定与逐镜 `visualBasis`，而 refs 流现存项目这两条数据都不成立（实测两个项目共 39 镜均无 visualBasis、profile 未配这两个目录）——硬挂会让老项目在开工第一秒被 `@paths.charsDir 未绑定` 挡死，那是**措施漂移**（把整批作业关在门外）而不是加固。专项门禁只跑第 ⑤ 判据：**新增路径依赖为零**（只吃 `@paths.storyboard`，本流本来就有），判据代码与 G0 同源（`StoryboardGate.pictureErrors` 单一真源，两入口口径不可能分叉），强度不打折。
+
+后果须知（刻意设计）：自带 stages 走形态②的项目若不含 `g0`，会被 R1「缺必经阶段 g0」拒绝开工；唯一允许的降级是项目 profile 里显式落笔 `flow.args.g0.requirePictureRefs=false`（留痕），不能默默拆掉。
+
+> 门禁覆盖现状：`drama-episode/v1`、`drama-episode-voice/v1` 走完整 G0；`drama-episode-refs/v1` 走第 ⑤ 判据专项门禁；`role-portrait/v1`、`trailer/v1` 无 storyboard 门禁（前者出的是参考图本身、后者只做后期装配，均不出画面，判据不适用）。
 
 ## 扩展规则（加新能力怎么走）
 

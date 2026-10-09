@@ -4,7 +4,7 @@
   "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_vae.safetensors"}},
   "lora": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["unet", 0], "lora_name": "Qwen-Image-Edit-2509\\Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors", "strength_model": 1.0}},
   "ms": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["lora", 0], "shift": 3.0}},
-  "img": {"class_type": "LoadImage", "inputs": {"image": "img2img_src.png"}},
+  "img": {"class_type": "LoadImage", "inputs": {"image": "$SRCIMAGE"}},
   "pos": {"class_type": "TextEncodeQwenImageEdit", "inputs": {"clip": ["clip", 0], "prompt": "$PROMPT", "vae": ["vae", 0], "image": ["img", 0]}},
   "neg": {"class_type": "TextEncodeQwenImageEdit", "inputs": {"clip": ["clip", 0], "prompt": "$NEGATIVE", "vae": ["vae", 0], "image": ["img", 0]}},
   "latent": {"class_type": "EmptySD3LatentImage", "inputs": {"width": $WIDTH, "height": $HEIGHT, "batch_size": 1}},

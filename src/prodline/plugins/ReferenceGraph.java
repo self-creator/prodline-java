@@ -42,6 +42,9 @@ public final class ReferenceGraph {
         List<String> errors = new ArrayList<>();
         List<String> unverified = new ArrayList<>();
         Map<String, Object> out = new LinkedHashMap<>();
+        // 关系数据模型（2026-10-09，借鉴 Toonflow）：把校验过的引用关系以边表落台账，
+        // 供关系级查询与断链检测。纯增量——不影响任何判据。
+        List<Map<String, Object>> relations = new ArrayList<>();
 
         // ① 镜头 id 唯一
         List<Object> shots = Json.arr(doc, "shots");
@@ -83,6 +86,12 @@ public final class ReferenceGraph {
                 }
                 if (!chars.containsKey(String.valueOf(who))) {
                     errors.add("台词引用未声明角色: " + who + "（shot " + shot.get("id") + "）");
+                } else {
+                    Map<String, Object> edge = new LinkedHashMap<>();
+                    edge.put("type", "shot-char");
+                    edge.put("from", String.valueOf(shot.get("id")));
+                    edge.put("to", String.valueOf(who));
+                    relations.add(edge);
                 }
             }
         }
@@ -100,7 +109,9 @@ public final class ReferenceGraph {
                     Map<String, Object> e = Json.parseObj(Files.readString(edl));
                     List<Object> clips = Json.arr(e, "clips");
                     out.put("edlClips", clips.size());
+                    int clipNo = 0;
                     for (Object o : clips) {
+                        clipNo++;
                         if (!(o instanceof Map<?, ?> cm)) {   // B14：非对象元素不得强转
                             errors.add("clips 元素不是对象（剪辑单结构非法）: " + clip(o));
                             continue;
@@ -115,6 +126,12 @@ public final class ReferenceGraph {
                             if (shot < 1 || shot > shots.size()) {
                                 errors.add("剪辑单引用不存在的镜头: shot " + shot
                                         + "（分镜表只有 " + shots.size() + " 镜）");
+                            } else {
+                                Map<String, Object> edge = new LinkedHashMap<>();
+                                edge.put("type", "clip-shot");
+                                edge.put("from", "clip" + clipNo);
+                                edge.put("to", String.valueOf(shot));
+                                relations.add(edge);
                             }
                         }
                         Object src = c.get("src");
@@ -139,6 +156,7 @@ public final class ReferenceGraph {
         if (!unverified.isEmpty() && requireRefs) {
             errors.add("存在 UNVERIFIED 且 requireRefs=true：" + unverified);
         }
+        out.put("relations", relations);
 
         if (!errors.isEmpty()) {
             out.put("why", "引用完整性校验失败");

@@ -149,6 +149,12 @@ public final class H3NativePlugin implements Capability {
         // 第三路参考图（可选）：给了 propTemplatePath3 + propRefMap2 才启用
         Map<String, Object> propRefMap2 = args.get("propRefMap2") instanceof Map<?, ?> m ? cast(m) : Map.of();
         String propTplPath3 = Json.strOr(args, "propTemplatePath3", "");
+        // ★ 音色参考（2026-10-08 加）：`MiniMaxH3ReferenceToVideo` 原生支持 ref_audios（max=3，
+        //   prompt 标签 <Audio j>）。此前三份模板 ref_audio 引用数 = 0，等于每镜语音由模型即兴
+        //   生成 → 跨镜音色漂移。挂上即锚定主说话人音色，仍由 H3 自己发声（不是 TTS/配音）。
+        //   ⚠ H3 声音条件是**单说话人**：同一镜两个角色都开口时，只能锚其中一个。
+        Map<String, Object> audioRefMap = args.get("audioRefMap") instanceof Map<?, ?> m ? cast(m) : Map.of();
+        String audioRefDefault = Json.strOr(args, "audioRefDefault", "");
         List<Object> propKeys = Json.arrOr(args, "propMatchKeys");
         Map<String, Object> extra = args.get("extraVars") instanceof Map<?, ?> m ? cast(m) : Map.of();
         List<Object> only = Json.arrOr(args, "only");
@@ -307,6 +313,11 @@ public final class H3NativePlugin implements Capability {
                 }
             }
 
+            // ③之二 音色参考：逐镜硬指定 > 兜底（audioRefDefault）
+            String audioRef = str(audioRefMap.get(shotKey));
+            if (audioRef.isEmpty()) audioRef = str(audioRefMap.get(String.valueOf(id)));
+            if (audioRef.isEmpty()) audioRef = audioRefDefault;
+
             // ④ vars
             Map<String, Object> vars = new LinkedHashMap<>();
             vars.put("PROMPT", prompt);
@@ -318,6 +329,7 @@ public final class H3NativePlugin implements Capability {
             List<String> need = new ArrayList<>(List.of("PROMPT", "SEED", "REF_IMAGE", "PREFIX"));
             if (!propRef.isEmpty()) { vars.put("REF_IMAGE2", propRef); need.add("REF_IMAGE2"); }
             if (!propRef2.isEmpty()) { vars.put("REF_IMAGE3", propRef2); need.add("REF_IMAGE3"); }
+            if (!audioRef.isEmpty()) { vars.put("REF_AUDIO", audioRef); need.add("REF_AUDIO"); }
             vars.put("WIDTH", W);
             vars.put("HEIGHT", H);
             vars.put("LENGTH", Json.longOr(shot, "frames", 124));
@@ -330,6 +342,7 @@ public final class H3NativePlugin implements Capability {
             one.put("ref", ref);
             if (!propRef.isEmpty()) one.put("propRef", propRef);
             if (!propRef2.isEmpty()) one.put("propRef2", propRef2);
+            if (!audioRef.isEmpty()) one.put("audioRef", audioRef);
             // 模板按本轮实际挂几张选：3 张 → 三参考模板；2 张 → 双参考；1 张 → 单参考
             String useText = !propRef2.isEmpty() ? propTplText3
                     : (!propRef.isEmpty() ? propTplText : tplText);

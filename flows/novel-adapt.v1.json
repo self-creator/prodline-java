@@ -1,0 +1,216 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）：『模块二 小说→成片』（单集）。从模块一（novel-writing.v1）的收官交接物——章节事件图谱——出发：交接物齐备→分镜事件溯源核验→G0 分镜门禁→出片→时长门禁→混音→音频门禁→成片→成片门禁。可选挂 reviewer 回路（成片指纹签核，借鉴 Toonflow）。项目只能引用本流并填 paths，不得改写结构。",
+ "name": "novel-adapt",
+ "version": "v1",
+ "title": "小说→成片（单集）：事件图谱交接→分镜溯源→G0→出片→G1→混音→G2→装配→G3；可选 review/g4/归档",
+ "required": [
+  "source",
+  "graph",
+  "g0",
+  "gen",
+  "g1",
+  "audio",
+  "g2",
+  "final",
+  "g3"
+ ],
+ "extendAllow": [
+  "review",
+  "g4",
+  "archive",
+  "archive_audio"
+ ],
+ "stages": [
+  {
+   "id": "source",
+   "action": "gates.requires",
+   "args": {
+    "requires": [
+     "@paths.novelEvents",
+     "@paths.storyboard",
+     "@paths.charCardDir",
+     "@paths.sceneLibDir"
+    ]
+   },
+   "_note": "模块间交接物齐备：novelEvents（模块一收官产出的事件图谱）+ 本集分镜 + 角色卡/场景库。缺任一即列清单拒跑——改编不是从零开始，没有图谱就没有『按事件调上下文』可言。",
+   "waits": []
+  },
+  {
+   "id": "graph",
+   "action": "gates.eventGraph",
+   "args": {
+    "eventsFile": "@paths.novelEvents",
+    "storyboard": "@paths.storyboard"
+   },
+   "_note": "分镜事件溯源核验（本流与 drama-episode.v1 的本质差异）：每镜必须声明 events（改编自哪些事件 id），引用必须落在图谱内——缺声明或引到不存在的 id 都 FAIL。这是『改编自哪段』的机判点：从此分镜与原著之间有一条机器可查的证据链，而不是『改编师说了算』。未被本集引用的事件记入 uncovered（每集只覆盖子集，属正常，只记账）。",
+   "waits": [
+    "stage.source.done"
+   ]
+  },
+  {
+   "id": "g0",
+   "action": "gates.storyboard",
+   "args": {
+    "storyboard": "@paths.storyboard",
+    "charsDir": "@paths.charCardDir",
+    "scenesDir": "@paths.sceneLibDir",
+    "requireVisualBasis": true
+   },
+   "_note": "G0 分镜前置门禁：锚点齐备＋visualBasis／角色卡／场景图实存＋参考图槽位逐张核验——不烧卡先拦。",
+   "waits": [
+    "stage.graph.done"
+   ]
+  },
+  {
+   "id": "gen",
+   "action": "v41.gen",
+   "args": {
+    "start": 1
+   },
+   "waits": [
+    "stage.g0.done"
+   ]
+  },
+  {
+   "id": "g1",
+   "action": "gates.shotDurations",
+   "args": {
+    "shotsDir": "@paths.shotsDir",
+    "shotsPrefix": "@paths.shotPrefix",
+    "shotsSuffix": "@paths.shotSuffix",
+    "storyboard": "@paths.storyboard",
+    "fps": 16
+   },
+   "_note": "G1 时长门禁：单镜时长偏差超阈值即拦。",
+   "waits": [
+    "stage.gen.done"
+   ]
+  },
+  {
+   "id": "audio",
+   "action": "v41.audio",
+   "args": {},
+   "waits": [
+    "stage.g1.done"
+   ]
+  },
+  {
+   "id": "g2",
+   "action": "gates.audioSegments",
+   "args": {
+    "audioDir": "@paths.audioDir",
+    "segments": [
+     {
+      "prefix": "nar",
+      "suffix": ".mp3"
+     },
+     {
+      "prefix": "dlg",
+      "suffix": ".mp3"
+     }
+    ],
+    "expectedCount": 0,
+    "freshMinutes": 720,
+    "requireTag": false,
+    "runTag": "@paths.runTag"
+   },
+   "_note": "音频段门禁：expectedCount=0（只查存在与新鲜度），精确对账由项目侧 flow.args.g2.expectedCount 覆盖（字面量）。",
+   "waits": [
+    "stage.audio.done"
+   ]
+  },
+  {
+   "id": "final",
+   "action": "edit.assemble",
+   "args": {
+    "edl": "@paths.edl",
+    "clipsDir": "@paths.shotsDir",
+    "clipPrefix": "@paths.shotPrefix",
+    "clipSuffix": "@paths.shotSuffix",
+    "audio": "@paths.mixedAudio",
+    "ffmpeg": "@paths.ffmpeg",
+    "out": "@paths.expectedFinal"
+   },
+   "waits": [
+    "stage.g2.done"
+   ]
+  },
+  {
+   "id": "g3",
+   "action": "gates.final",
+   "args": {
+    "video": "@paths.expectedFinal",
+    "audio": "@paths.mixedAudio",
+    "ffmpeg": "@paths.ffmpeg",
+    "toleranceSec": 0.5,
+    "expectResolution": "@paths.expectResolution",
+    "storyboard": "@paths.storyboard",
+    "charRefsDir": "@paths.charRefsDir",
+    "requireWhisper": false
+   },
+   "_note": "G3 成片门禁：音画差/分辨率/素材版本戳/whisper（默认关，项目侧开）。",
+   "waits": [
+    "stage.final.done"
+   ]
+  },
+  {
+   "id": "review",
+   "action": "gates.approval",
+   "args": {
+    "approvalFile": "@paths.reviewFile",
+    "subject": "@paths.expectedFinal",
+    "requireItems": [
+     "剧情与分镜一致",
+     "无穿帮伪字",
+     "节奏达标",
+     "台词与口型对齐",
+     "合规通过"
+    ],
+    "allowStates": [
+     "APPROVED"
+    ]
+   },
+   "_note": "reviewer 回路（借鉴 Toonflow 监督层）：成片指纹签核——reviewFile 的验收单记着成片 SHA-256，成片重出（regen）后凭据自动失效必须重审。这是『AI 产出未经人验收不得外发』的机判落点：挂上本阶段的项目，成片没有签核记录就过不了交付。",
+   "waits": [
+    "stage.g3.done"
+   ]
+  },
+  {
+   "id": "g4",
+   "action": "gates.referenceGraph",
+   "args": {
+    "storyboard": "@paths.storyboard",
+    "edl": "@paths.edl"
+   },
+   "_note": "参考图—分镜一致性台账（告警型，记 limitation 不阻断）；2026-10-09 起输出 relations 边表（shot→char 台词边 / clip→shot）入台账，供关系级查询。",
+   "waits": [
+    "stage.g1.done"
+   ]
+  },
+  {
+   "id": "archive",
+   "action": "archive.copy",
+   "args": {
+    "from": "@paths.expectedFinal",
+    "toDir": "@paths.finalOutDir",
+    "name": "@paths.archiveVideoName"
+   },
+   "waits": [
+    "stage.g3.done"
+   ]
+  },
+  {
+   "id": "archive_audio",
+   "action": "archive.copy",
+   "args": {
+    "from": "@paths.mixedAudio",
+    "toDir": "@paths.audioOutDir",
+    "name": "@paths.archiveAudioName"
+   },
+   "waits": [
+    "stage.archive.done"
+   ]
+  }
+ ]
+}

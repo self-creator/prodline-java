@@ -35,10 +35,14 @@
        "height": "@paths.height",
        "seed": "@paths.seed",
        "steps": "@paths.steps",
-       "cfg": "@paths.cfg",
-       "prefix": "@paths.prefix"
-     },
-     "_note": "单张角色定妆照。★ 与视频产线共享同一块 12GB 显卡，必须串行：视频批次跑完再出图，否则 OOM 抢显存。批量出图＝项目侧换 paths.prompt 重复调用本流（一条流出一张）。",
+      "cfg": "@paths.cfg",
+      "prefix": "@paths.prefix",
+      "srcImage": "@paths.srcImage",
+      "srcImage2": "@paths.srcImage2",
+      "srcImage3": "@paths.srcImage3",
+      "comfyInputDir": "@paths.comfyInputDir"
+    },
+    "_note": "单张角色定妆照。★ 与视频产线共享同一块 12GB 显卡，必须串行：视频批次跑完再出图，否则 OOM 抢显存。批量出图＝项目侧换 paths.prompt 重复调用本流（一条流出一张）。图生图（保身份）：模板含 $SRCIMAGE 槽位时 srcImage+comfyInputDir 必填，插件负责把参考图拷进 ComfyUI input 并注入模板；缺即拒跑（不回落旧文件，防身份串图——2026-10-07 实锤）。",
      "waits": [
        "stage.creative.done"
      ]

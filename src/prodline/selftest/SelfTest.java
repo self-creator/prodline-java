@@ -43,7 +43,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 134;   // 改断言后按输出提示同步改（T17 参考图槽位新增 1 条）
+    private static final int EXPECTED_CHECKS = 147;   // 改断言后按输出提示同步改（T17 参考图槽位 +1、gates.pictureRefs 专项门禁 +1、T48 事件图谱与双模块 +12）
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -99,6 +99,7 @@ public final class SelfTest {
             t47_synthRigidWiring();
             t45_runGovernance();
             t46_gpuIdleGuard();
+            t48_eventGraphAndModules();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -377,6 +378,89 @@ public final class SelfTest {
             try (Stream<Path> w = Files.walk(root)) {
                 w.sorted((x, y) -> y.toString().compareTo(x.toString())).forEach(f -> f.toFile().delete());
             } catch (Exception ignore) { /* 夹具清理失败不遮蔽断言结果 */ }
+        }
+    }
+
+    /** T48：事件图谱门禁（gates.eventGraph，借鉴 Toonflow 章节事件图谱）+ 双模块标准流结构。2026-10-09。 */
+    private static void t48_eventGraphAndModules() throws Exception {
+        Path root = Files.createTempDirectory("t48_evgraph");
+        try {
+            // 合法图谱夹具：两个事件
+            Path ef = root.resolve("novel-events.json");
+            Files.writeString(ef, "{\"novel\":\"测试书\",\"events\":["
+                    + "{\"id\":\"ev01\",\"chapter\":3,\"title\":\"开局\",\"summary\":\"主角入场\",\"chars\":[\"林晚\"]},"
+                    + "{\"id\":\"ev02\",\"chapter\":4,\"title\":\"转折\",\"summary\":\"盟友现身\",\"chars\":[\"林晚\",\"陈默\"]}]}");
+            var ok = prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString()));
+            check("T48 图谱: 合法图谱（2 事件/id 唯一/chapter 正整数）→ PASS",
+                    prodline.kernel.Capability.ActionResult.PASS.equals(ok.status())
+                            && ok.data().get("events") instanceof Number n && n.intValue() == 2,
+                    String.valueOf(ok.data()));
+
+            // 结构非法三连：重复 id / chapter 非正整数 / events 空
+            Path dup = root.resolve("dup.json");
+            Files.writeString(dup, "{\"events\":[{\"id\":\"ev01\",\"chapter\":1},{\"id\":\"ev01\",\"chapter\":2}]}");
+            check("T48 图谱: 事件 id 重复 → FAIL",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", dup.toString())).status()), null);
+            Path badCh = root.resolve("badch.json");
+            Files.writeString(badCh, "{\"events\":[{\"id\":\"ev01\",\"chapter\":0}]}");
+            var chR = prodline.plugins.EventGraph.check(Map.of("eventsFile", badCh.toString()));
+            check("T48 图谱: chapter 非正整数 → FAIL 且点名",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(chR.status()) && String.valueOf(chR.data()).contains("chapter"), String.valueOf(chR.data()));
+            Path empty = root.resolve("empty.json");
+            Files.writeString(empty, "{\"events\":[]}");
+            check("T48 图谱: events 空数组 → FAIL（模块一必须先产出事件）",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", empty.toString())).status()), null);
+
+            // 分镜溯源：合法（events 落图内 + 未引用记账）与两种非法（缺声明 / 引用不存在）
+            Path sbOk = root.resolve("sb-ok.json");
+            Files.writeString(sbOk, "{\"shots\":[{\"id\":1,\"events\":[\"ev01\"]},{\"id\":2,\"events\":[\"ev01\"]}]}");
+            var srcOk = prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "storyboard", sbOk.toString()));
+            boolean uncoveredHasEv02 = srcOk.data().get("uncovered") instanceof java.util.Collection<?> u && u.contains("ev02");
+            check("T48 溯源: 每镜 events 合法 → PASS；未引用事件进 uncovered；relations 有 shot-event 边",
+                    prodline.kernel.Capability.ActionResult.PASS.equals(srcOk.status()) && uncoveredHasEv02
+                            && String.valueOf(srcOk.data().get("relations")).contains("shot-event"),
+                    String.valueOf(srcOk.data()));
+            Path sbNo = root.resolve("sb-no.json");
+            Files.writeString(sbNo, "{\"shots\":[{\"id\":1,\"dialogue\":[]}]}");
+            var missR = prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "storyboard", sbNo.toString()));
+            check("T48 溯源: 镜头缺 events 声明 → FAIL（fail-closed：改编自哪段不许悬空）",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(missR.status()) && String.valueOf(missR.data()).contains("缺 events"), String.valueOf(missR.data()));
+            Path sbBad = root.resolve("sb-bad.json");
+            Files.writeString(sbBad, "{\"shots\":[{\"id\":1,\"events\":[\"ev09\"]}]}");
+            check("T48 溯源: 引用不存在的事件 → FAIL",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "storyboard", sbBad.toString())).status()), null);
+
+            // 分集地图：全覆盖 PASS / 重复改编 FAIL / 悬空 FAIL
+            Path planOk = root.resolve("plan-ok.json");
+            Files.writeString(planOk, "{\"episodes\":[{\"ep\":1,\"events\":[\"ev01\",\"ev02\"]}]}");
+            check("T48 分集: 全部分配 → PASS",
+                    prodline.kernel.Capability.ActionResult.PASS.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "episodePlan", planOk.toString())).status()), null);
+            Path planDup = root.resolve("plan-dup.json");
+            Files.writeString(planDup, "{\"episodes\":[{\"ep\":1,\"events\":[\"ev01\"]},{\"ep\":2,\"events\":[\"ev01\",\"ev02\"]}]}");
+            check("T48 分集: 同事件分给两集（重复改编）→ FAIL",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "episodePlan", planDup.toString())).status()), null);
+            Path planGap = root.resolve("plan-gap.json");
+            Files.writeString(planGap, "{\"episodes\":[{\"ep\":1,\"events\":[\"ev01\"]}]}");
+            check("T48 分集: 悬空事件（未分配也未显式 drop）→ FAIL",
+                    prodline.kernel.Capability.ActionResult.FAIL.equals(prodline.plugins.EventGraph.check(Map.of("eventsFile", ef.toString(), "episodePlan", planGap.toString())).status()), null);
+
+            // 双模块标准流结构：模块一/模块二存在、必经阶段数、可选项路由正确
+            var flows = prodline.workflow.StandardFlows.all(prodline.workflow.StandardFlows.dir());
+            prodline.workflow.StandardFlows.Template writing = null, adapt = null;
+            for (var t : flows) {
+                if ("novel-writing".equals(t.name()) && "v1".equals(t.version())) writing = t;
+                if ("novel-adapt".equals(t.name()) && "v1".equals(t.version())) adapt = t;
+            }
+            check("T48 双模块: 模块一 novel-writing/v1 在册（必经 7 阶段，收官 events 事件图谱）",
+                    writing != null && writing.required().size() == 7 && writing.required().contains("events")
+                            && writing.extendAllow().contains("uat"),
+                    writing == null ? "未发现 novel-writing/v1" : String.valueOf(writing.required()));
+            check("T48 双模块: 模块二 novel-adapt/v1 在册（必经 9 阶段含 graph 溯源，可选 review 回路）",
+                    adapt != null && adapt.required().size() == 9 && adapt.required().contains("graph")
+                            && adapt.extendAllow().containsAll(List.of("review", "g4", "archive", "archive_audio")),
+                    adapt == null ? "未发现 novel-adapt/v1" : String.valueOf(adapt.required()));
+        } finally {
+            // 临时目录留给系统清理（自检零依赖原则：不装不卸）
         }
     }
 
@@ -764,6 +848,39 @@ public final class SelfTest {
         check("T17 参考图槽位: <Picture N> 缺绑 FAIL（点名起始帧）/ 补齐 PASS",
                 picFail && picPass,
                 "r5=" + r5.status() + r5.data() + " r6=" + r6.status() + r6.data());
+        // ⑥ gates.pictureRefs —— refs 出片流的专项门禁（天师事故左移）。
+        //    守卫不能恒真：同一个缺绑分镜在两个入口都必须 FAIL，补齐后都必须 PASS（同源判据不许分叉口径）。
+        boolean prFailMissing = true, prPassOk = true, prNaOk = true, prNoArgs = true;
+        for (int k = 0; k < 6; k++) {
+            String visual = k == 0
+                    ? "<Picture 1> is the man. <Picture 2> is the opening composition of this shot."
+                    : "雨夜高台决斗（不用 Picture 语法）";
+            int refs = k % 3;                       // 0/1/2 张绑定
+            String refsJson = refs == 0 ? "" : refs == 1 ? ",\"refs_all\":[\"a.png\"]"
+                    : ",\"refs_all\":[\"a.png\",\"b.png\"]";
+            Files.writeString(sb, "{\"chars\":{\"测试角色甲\":\"灰袍木簪\"},"
+                    + "\"shots\":[{\"id\":1,\"visual\":\"" + visual + "\",\"frames\":96" + refsJson + "}]}");
+            Map<String, Object> a = new java.util.LinkedHashMap<>();
+            a.put("storyboard", sb.toString());
+            var pr = prodline.plugins.StoryboardGate.checkPictureRefs(a);
+            boolean usesPic = (k == 0);
+            boolean wantFail = usesPic && refs < 2;
+            boolean failed = Capability.ActionResult.FAIL.equals(pr.status());
+            if (wantFail != failed) prFailMissing = false;
+            if (failed && usesPic && !String.valueOf(pr.data().get("errors")).contains("Picture 2(起始帧)")) {
+                prFailMissing = false;              // FAIL 了但没点名起始帧 = 报告不可用
+            }
+            if (!wantFail && !Capability.ActionResult.PASS.equals(pr.status())) prPassOk = false;
+            if (!usesPic && refs == 0 && Capability.ActionResult.PASS.equals(pr.status())) {
+                // 不用 <Picture N> 语法：判据不适用 → 记 N/A 后放行（不得假装核过）
+                prNaOk = String.valueOf(pr.data().get("pictureRefCheck")).contains("判据不适用");
+            }
+        }
+        prNoArgs = Capability.ActionResult.FAIL.equals(
+                prodline.plugins.StoryboardGate.checkPictureRefs(Map.of()).status());
+        check("T17 参考图专项门禁 gates.pictureRefs: 缺绑FAIL(点名起始帧)/补齐PASS/未用Picture记N·A/缺参FAIL，且与G0同口径",
+                prFailMissing && prPassOk && prNaOk && prNoArgs,
+                "missing=" + prFailMissing + " pass=" + prPassOk + " na=" + prNaOk + " args=" + prNoArgs);
     }
 
     // ── T18 tomato 番茄平台小说门禁 ─────────────────────────────────────────

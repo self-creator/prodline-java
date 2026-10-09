@@ -36,8 +36,21 @@ public final class GatesPlugin implements Capability {
         ctx.registerAction("gates.final", GatesPlugin::finalCheck);
         ctx.registerAction("gates.referenceGraph", ReferenceGraph::check);
         ctx.registerAction("gates.storyboard", StoryboardGate::check);
+        // 参考图绑定专项门禁（2026-10-06 起始帧缺绑事故）：与 G0 第⑤判据同源（StoryboardGate.pictureErrors），
+        // 但只吃 storyboard 一个必填、不引入 charsDir/scenesDir/visualBasis 依赖 —— 供 refs 出片流在
+        // 「不把老项目挡在门外」的前提下把起始帧静默丢失拦在 gen 之前。详见 StoryboardGate.checkPictureRefs。
+        ctx.registerAction("gates.pictureRefs", StoryboardGate::checkPictureRefs);
         ctx.registerAction("gates.requires", GatesPlugin::requires);
         ctx.registerAction("gates.novelConsistency", GatesPlugin::novelConsistency);
+        // 2026-10-08 加：剧本大纲"机器自检 + 人工签核"两段式卡点。
+        // 起因：本项目正文先于大纲产出（写太快），而"大纲合格"此前无任何机器判据 →
+        // 大纲是"改一次省十万字"的地方，必须先用 gates.outline 锁内容，再用 gates.approval 锁人。
+        ctx.registerAction("gates.outline", GatesPlugin::outline);
+        ctx.registerAction("gates.approval", GatesPlugin::approval);
+        // 2026-10-09 加：事件图谱门禁（借鉴 Toonflow 章节事件图谱）。模块一「创意→小说」收官
+        // 产出 novel-events.json（结构校验），模块二「小说→成片」开工前核验分镜溯源
+        // （每镜 events 引用必须落图内）与分集地图覆盖（悬空事件即 FAIL）。
+        ctx.registerAction("gates.eventGraph", EventGraph::check);
         // 2026-10-04 全量搬迁补齐：七阶段工作流门禁（旧协议 stage-gates 的 11 条规则型门禁）
         // 判据全在脚本侧，系统侧只做「参数透传 + 退出码判 PASS/FAIL + 留痕」。
         ctx.registerAction("gates.aiFlavor", a -> gateByName("aiFlavor", a));
@@ -408,6 +421,172 @@ public final class GatesPlugin implements Capability {
             return Capability.ActionResult.fail(out);
         }
         return Capability.ActionResult.pass(out);
+    }
+
+    // ── 大纲门禁（2026-10-08 加：剧本大纲先过机器自检，再进人工审核） ──────────
+    // args: { outline, minChars=800, requiredSections=[...] }
+    // 三判据全过才 PASS：① 大纲文件存在 ② 中文字数达标 ③ 必备小节关键词全部出现。
+    // 为什么必做：此前"大纲合格"没有任何机器判据，全靠人读——人一忙，"跳过大纲"就成了默认；
+    // 而大纲是全书唯一"改一次省十万字"的地方，它没锁死之前，任何下游产出都是白费。
+    public static Capability.ActionResult outline(Map<String, Object> args) {
+        String outlinePath = Json.strOr(args, "outline", null);
+        if (outlinePath == null || outlinePath.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 outline（大纲文件路径）"));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        Path p = Path.of(outlinePath);
+        if (!Files.isRegularFile(p)) {
+            out.put("why", "大纲文件不存在: " + outlinePath);
+            return Capability.ActionResult.fail(out);
+        }
+        String text;
+        try {
+            text = Files.readString(p, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "大纲读取失败: " + e));
+        }
+        long minChars = Json.longOr(args, "minChars", 800);
+        int cjk = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch >= 0x4E00 && ch <= 0x9FA5) cjk++;
+        }
+        List<Object> sections = new ArrayList<>();
+        Object rawSections = args.get("requiredSections");
+        // 兼容两种写法：数组（流内字面量 / flow.args 覆盖）与分隔字符串（@paths 引用只能给字符串）。
+        // 起因（2026-10-08 实测）：引擎的 @paths 深替换**只对字符串生效**（WorkflowEngine.substString），
+        // 于是 profile.paths 里的数组经 "@paths.xxx" 引用进来会变成字符串 "[a, b]"，
+        // 直接 Json.arrOr 抛「字段不是数组」⇒ stage ERROR。这里按分隔符剥一层，引用与字面量都能用。
+        if (rawSections instanceof List<?> l) {
+            sections.addAll(l);
+        } else if (rawSections instanceof String s && !s.isBlank()) {
+            for (String part : s.split("[,，、;；|]")) {
+                if (!part.isBlank()) sections.add(part.trim());
+            }
+        }
+        List<String> missing = new ArrayList<>();
+        for (Object o : sections) {
+            String s = String.valueOf(o);
+            if (!s.isBlank() && !text.contains(s)) missing.add(s);
+        }
+        List<String> problems = new ArrayList<>();
+        if (cjk < minChars) problems.add("大纲字数不足：" + cjk + " < " + minChars);
+        if (!missing.isEmpty()) problems.add("大纲缺少必备小节: " + missing);
+        out.put("chars", cjk);
+        out.put("sectionsChecked", sections.size());
+        out.put("sha256", sha256(p));
+        if (!problems.isEmpty()) {
+            if (!missing.isEmpty()) out.put("missingSections", missing);
+            out.put("why", String.join(" | ", problems));
+            return Capability.ActionResult.fail(out);
+        }
+        return Capability.ActionResult.pass(out);
+    }
+
+    // ── 人工审核门禁（2026-10-08 加：把"卡人工审核"从口头约定变成机器判据） ──────
+    // args: { approvalFile, subject, requireItems=[...], allowStates=["APPROVED"] }
+    // 五判据全过才 PASS：
+    //   ① 验收单存在（缺 → 流程卡在此处，等人工签核，不自动放行）
+    //   ② state 在白名单内（默认 APPROVED）
+    //   ③ reviewer 非空（谁审的必须留名）
+    //   ④ ★ 验收单记录的 subjectSha256 == subject 当前指纹
+    //      —— 验收之后又被改过 = 原验收作废，必须重审。这是"卡住"的实质：
+    //         没有它，人审完随手改一版，凭据还是绿的（假绿最贵的一种）。
+    //   ⑤ requireItems 逐项必须为 true（"没勾"不得读成"通过"）
+    // 分工：机器门禁拦"机器做错的"，人工门禁拦"人没看的"。二者不可互相替代。
+    public static Capability.ActionResult approval(Map<String, Object> args) {
+        String apPath = Json.strOr(args, "approvalFile", null);
+        String subjectPath = Json.strOr(args, "subject", null);
+        if (apPath == null || apPath.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 approvalFile（人工验收单路径）"));
+        }
+        if (subjectPath == null || subjectPath.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 subject（被审对象路径）"));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        Path ap = Path.of(apPath);
+        Path subj = Path.of(subjectPath);
+        if (!Files.isRegularFile(ap)) {
+            out.put("why", "未提交人工验收单——流程卡在此处等人工签核: " + apPath);
+            out.put("next", "按模板填验收单（state=APPROVED / reviewer / subjectSha256 / 逐项 checklist）后重跑本阶段");
+            return Capability.ActionResult.fail(out);
+        }
+        if (!Files.isRegularFile(subj)) {
+            return Capability.ActionResult.fail(Map.of("why", "被审对象不存在: " + subjectPath));
+        }
+        Map<String, Object> doc;
+        try {
+            doc = Json.parseObj(Files.readString(ap, StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "验收单解析失败: " + e));
+        }
+        String state = Json.strOr(doc, "state", "");
+        String reviewer = Json.strOr(doc, "reviewer", "");
+        String recorded = Json.strOr(doc, "subjectSha256", "");
+        String actual = sha256(subj);
+        List<String> allow = new ArrayList<>();
+        for (Object o : Json.arrOr(args, "allowStates")) allow.add(String.valueOf(o));
+        if (allow.isEmpty()) allow.add("APPROVED");
+
+        List<String> problems = new ArrayList<>();
+        if (!allow.contains(state)) {
+            problems.add("结论未通过: state=" + (state.isBlank() ? "(空)" : state) + "（允许: " + allow + "）");
+        }
+        if (reviewer.isBlank()) problems.add("reviewer 为空（谁审的必须留名）");
+        if (recorded.isBlank()) problems.add("验收单缺 subjectSha256（无法证明审的是哪一版）");
+        else if (actual == null) problems.add("被审对象指纹读取失败: " + subjectPath);
+        else if (!recorded.equals(actual)) {
+            problems.add("★ 被审对象在验收后被修改（指纹不符）——原验收作废，须重新审阅并出新验收单");
+        }
+
+        List<Object> items = new ArrayList<>();
+        Object rawItems = args.get("requireItems");
+        // 同 gates.outline：兼容数组与分隔字符串（@paths 引用只能给字符串）。
+        if (rawItems instanceof List<?> l) {
+            items.addAll(l);
+        } else if (rawItems instanceof String s && !s.isBlank()) {
+            for (String part : s.split("[,，、;；|]")) {
+                if (!part.isBlank()) items.add(part.trim());
+            }
+        }
+        List<String> notOk = new ArrayList<>();
+        if (!items.isEmpty()) {
+            Map<String, Object> checklist = Json.obj(doc, "checklist");
+            for (Object o : items) {
+                String k = String.valueOf(o);
+                Object v = checklist.get(k);
+                boolean ok = (v instanceof Boolean b) && b;
+                if (!ok) notOk.add(k + "=" + (v == null ? "(未勾选)" : v));
+            }
+            out.put("checklistChecked", items.size());
+        }
+        if (!notOk.isEmpty()) {
+            out.put("failedItems", notOk);
+            problems.add("验收单勾选项未通过: " + notOk);
+        }
+
+        out.put("state", state);
+        out.put("reviewer", reviewer);
+        out.put("subjectSha256", actual == null ? "" : actual.substring(0, Math.min(12, actual.length())));
+        if (!problems.isEmpty()) {
+            out.put("why", String.join(" | ", problems));
+            return Capability.ActionResult.fail(out);
+        }
+        out.put("reviewedAt", Json.strOr(doc, "reviewedAt", ""));
+        out.put("notes", Json.strOr(doc, "notes", ""));
+        return Capability.ActionResult.pass(out);
+    }
+
+    /** 文件 SHA-256（读不到返回 null，不返回空串——空串会让"两边都读不到"退化成"相等"的假绿）。 */
+    private static String sha256(Path p) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            StringBuilder b = new StringBuilder();
+            for (byte x : md.digest(Files.readAllBytes(p))) b.append(String.format("%02x", x));
+            return b.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // ── G1 逐镜时长对账 ─────────────────────────────────────────────────────

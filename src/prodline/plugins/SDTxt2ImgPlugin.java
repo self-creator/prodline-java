@@ -79,14 +79,32 @@ public final class SDTxt2ImgPlugin implements Capability {
         long poll = Math.max(1, Json.longOr(args, "pollSec", 20));
         long zombie = Json.longOr(args, "zombieSec", 0);
 
+        // ★ 图生图（保身份）：srcImage = 参考图（如角色定妆基准照），comfyInputDir = ComfyUI 的 input 目录。
+        //   起因 2026-10-07 实锤：模板 LoadImage 硬编码 img2img_src.png，profile 给的 srcImage 键无人消费
+        //   —— 出的"颜良起始帧"实为上次试验残留的藤原凛（身份完全错误，7 分钟白烧）。
+        //   修法：把 srcImage 拷进 ComfyUI input 目录、以 $SRCIMAGE 注入模板 LoadImage。
+        //   fail-closed：模板有 $SRCIMAGE 槽位但 srcImage/comfyInputDir 缺失 ⇒ 拒跑，绝不回落到
+        //   input 目录里的旧文件（那正是这次身份串图的成因）。
+        String comfyInputDir = Json.strOr(args, "comfyInputDir", "");
+        List<String> need = new ArrayList<>(List.of("PROMPT", "SEED", "PREFIX"));
+
         String tplText;
         try {
             tplText = Files.readString(tp, StandardCharsets.UTF_8);
         } catch (Exception e) {
             return Capability.ActionResult.fail(Map.of("why", "SDXL 模板读取失败: " + e));
         }
-
         Map<String, Object> vars = new LinkedHashMap<>();
+
+        // 图生图接线（在模板变量替换前完成拷贝与注入）
+        // ★ 三档参考图共用同一份 fail-closed 口径（wireRefImage 单一真源）：
+        //   SRCIMAGE←args.srcImage、SRCIMAGE2←args.srcImage2、SRCIMAGE3←args.srcImage3。
+        //   多角色镜（2ref/3ref）由此走 TextEncodeQwenImageEditPlus 模板保多人身份。
+        for (String[] pair : new String[][]{{"SRCIMAGE", "srcImage"}, {"SRCIMAGE2", "srcImage2"}, {"SRCIMAGE3", "srcImage3"}}) {
+            String err = wireRefImage(Json.strOr(args, pair[1], ""), comfyInputDir, pair[0], pair[1], tplText, vars, need);
+            if (err != null) return Capability.ActionResult.fail(Map.of("why", err));
+        }
+
         vars.put("PROMPT", prompt);
         vars.put("NEGATIVE", negative);
         vars.put("CKPT", ckpt);
@@ -98,9 +116,9 @@ public final class SDTxt2ImgPlugin implements Capability {
         vars.put("CFG", cfg);
         vars.put("PREFIX", prefix);
 
-        // ★ 核心三项必须有槽位；其余（CKPT/NEGATIVE/WIDTH/HEIGHT/STEPS/CFG）属"模板可能用到"，
+        // ★ 核心三项必须有槽位（need 在 srcImage 接线处声明，便于按需追加 SRCIMAGE）；
+        //   其余（CKPT/NEGATIVE/WIDTH/HEIGHT/STEPS/CFG）属"模板可能用到"，
         //   即便模板没用到也不算错（与 H3 的 extraVars 口径一致）。
-        List<String> need = new ArrayList<>(List.of("PROMPT", "SEED", "PREFIX"));
 
         Map<String, Object> out = new LinkedHashMap<>();
         try {
@@ -115,5 +133,46 @@ public final class SDTxt2ImgPlugin implements Capability {
             out.put("why", "SDXL 执行异常: " + ex);
             return Capability.ActionResult.fail(out);
         }
+    }
+
+    /**
+     * 单个参考图的 fail-closed 接线（SRCIMAGE/SRCIMAGE2/SRCIMAGE3 共用，单一真源）。
+     *
+     * <p>双向校验：模板有槽位而 args 未给 ⇒ 拒跑（绝不回落到 input 目录的旧文件——
+     * 2026-10-07 串图事故成因）；args 给了而模板无槽位 ⇒ 同样拒跑（PASS 会是假绿）。
+     * 拷贝做**内容比对**：同名同内容跳过（省 IO、留 mtime 给排查）。
+     *
+     * @return null = 接线成功或不适用；非 null = 人类可读的拒跑理由
+     */
+    private static String wireRefImage(String srcPath, String comfyInputDir, String varName, String argName,
+                                       String tplText, Map<String, Object> vars, List<String> need) {
+        boolean hasSlot = tplText.contains("$" + varName);
+        boolean hasArg = srcPath != null && !srcPath.isEmpty();
+        if (hasSlot && !hasArg)
+            return "模板含 $" + varName + " 槽位但 args." + argName + " 未给 —— 图生图缺参考图，拒跑"
+                    + "（宁可 FAIL 也不许回落到 input 目录的旧文件：那会把别人的脸画进来）";
+        if (!hasSlot && hasArg)
+            return "args." + argName + " 已给但模板无 $" + varName + " 槽位 —— 参考图不会生效，PASS 会是假绿，拒跑";
+        if (!hasSlot) return null;
+        if (comfyInputDir == null || comfyInputDir.isEmpty())
+            return "模板含 $" + varName + " 槽位但 args.comfyInputDir 未给 —— 无法把参考图送进 ComfyUI input 目录";
+        Path src = Path.of(srcPath);
+        if (!Files.isRegularFile(src))
+            return "参考图不存在: " + srcPath;
+        String base = src.getFileName().toString();
+        try {
+            Path dst = Path.of(comfyInputDir, base);
+            if (!Files.isRegularFile(dst)
+                    || Files.size(dst) != Files.size(src)
+                    || !java.util.Arrays.equals(Files.readAllBytes(dst), Files.readAllBytes(src))) {
+                Files.createDirectories(dst.getParent());
+                Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            return "参考图拷入 ComfyUI input 失败: " + e;
+        }
+        vars.put(varName, base);
+        need.add(varName);
+        return null;
     }
 }

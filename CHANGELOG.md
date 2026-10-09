@@ -3,6 +3,26 @@
 > 本文件承接特性与修复的历史记录（README 只保留特性与操作手册）。
 > 协议面文件，同样受自检 T20 洁净约束（零盘符、零具体项目名）。
 
+## 2026-10-09
+
+- **双模块化标准流 + 事件图谱门禁（借鉴开源短剧工作台 Toonflow 的可取设计，GitHub 调研对比报告 2026-10-09）**：把创作链拆成两个有机器契约的模块——① 新标准流 `novel-writing/v1`（创意→小说）：创意包→大纲自检→人工签核→成稿→字数/污染/钩子三道门禁→**收官强制产出章节事件图谱**（`novel-events.json`，结构机判：events 非空/id 唯一/chapter 正整数）；② 新标准流 `novel-adapt.v1`（小说→成片，单集）：开工必验**模块间交接物**——`gates.eventGraph`（新 action）核验分镜溯源：每镜 `events` 引用必须落在图谱内、缺声明或引到不存在 id 都 FAIL（「改编自哪段」从口说变成机器可查证据链）；可选 `episodePlan` 分集地图模式：每个事件要么分给某集、要么显式 drop，悬空即 FAIL（与剪辑单「没用的必须交代」同哲学），同事件分两集（重复改编）也 FAIL。③ `gates.approval` 复用为 **reviewer 回路**（novel-adapt 可选 `review` 阶段）：成片 SHA-256 指纹签核，regen 后凭据自动失效——「AI 产出未经人验收不得外发」的机判落点。④ `gates.referenceGraph` 输出补 **relations 边表**（shot→char 台词边 / clip→shot）入台账：镜头↔角色↔剪辑单关系从「校验过就扔」变成机器可查图数据（关系级查询/断链检测的地基）。⑤ 校正 README 能力计数为机判口径（T44 实测 25 插件/97 action，原文 24/92 已过期）。自检 135→147 全绿（T48 十二断言：图谱结构×4/分镜溯源×3/分集地图×3/双流在册×2；两条新流同时被 T44 全流 lint 自动覆盖）。刻意不做：无限画布 GUI、供应商可编程沙盒——创作交互归 agent 会话，引擎只管机器契约。（本次）
+
+## 2026-10-08
+
+- **新增两段式卡点：`gates.outline`（大纲机器自检）＋ `gates.approval`（人工审核门禁）＋标准流 `novel-plan/v1`**。起因是当日实况：某新项目开工时**正文先于大纲产出**——不是没人知道"要先定大纲"，而是**"大纲合格"此前没有任何机器判据**，全靠人读；人一忙，"跳过大纲"就成了默认路径，而大纲是全书唯一「改一次省十万字」的地方，它没锁死之前下游产出全是白费。修法不是加一句口头纪律，而是把卡点做成能力。
+  - **`gates.outline`**：三判据全过才 PASS —— ①大纲文件存在 ②中文字数 ≥ `minChars`（默认 800）③`requiredSections`（默认一句话/主线/人物/钩子/分集）逐项在正文中出现，缺哪项点名哪项。空/缺配置一律 FAIL（沿用本项目"没配置不得读成检查通过"的既有纪律）。
+  - **`gates.approval`**：五判据全过才 PASS —— ①验收单存在（**不存在 → 流程就停在这里等人工签核**，不自动放行）②`state` 在白名单内（默认 APPROVED）③`reviewer` 非空 ④**验收单记录的 `subjectSha256` == 被审对象当前 SHA-256** ⑤`requireItems` 逐项为 `true`（"没勾"不得读成"通过"）。
+  - **为什么④是这套机制的核心**：没有指纹绑定，人审完随手改一版，凭据照样是绿的 —— 就会出现「审的是 A、跑的是 B、台账全绿」。有了它，**改一个字就得重审**（实测：改动被审文件后同一条命令由 PASS 转 FAIL 并点名"原验收作废"）。
+  - **标准流 `novel-plan/v1`**：`outline → approval`（`required` 双必经），下游 stage 只要 `waits: stage.approval.done` 即被锁死；`extendAllow: archive`。语义分工写进 README：机器门禁拦「机器做错的」，人工门禁拦「人没看的」，二者不可互相替代。
+  - **能力边界实测（已写进流内 `_note`，避免下次再踩）**：引擎的 `@paths` 深替换**只对字符串生效**（`WorkflowEngine.substString`）。把 profile.paths 里的**数组/数字**经 `@paths.xxx` 引用进 stage args，会先被字符串化（数组 → `"[a, b]"`），插件侧 `Json.arrOr` 随即抛 `字段不是数组` ⇒ stage **ERROR**（本轮实测：首跑即红，台账堆栈直达 `GatesPlugin.outline`）。故 `novel-plan/v1` 中 `minChars`（数字）与 `requiredSections` / `requireItems`（数组）一律写成**字面量**，项目侧要改走 `flow.args.<stageId>` 覆盖；同时两个新门禁**已兼容分隔字符串写法**（`,` `，` `、` `;` `|`），供确实需要外部引用的项目使用。
+  - **两段式卡点的实测证据（不靠文档自证）**：①未签核 → `outline PASS / approval FAIL`，理由是「未提交人工验收单——流程卡在此处等人工签核」；②**负向自测**：把验收单改成 `state=APPROVED` + `reviewer` 有值 + 7 项 checklist 全 `true`，但 `subjectSha256` 故意写错 → 仍 **FAIL**，理由「★ 被审对象在验收后被修改（指纹不符）——原验收作废」。即「审的是 A、跑的是 B」这条最贵的假绿被直接堵死。自测后验收单已复原为 `PENDING`（**agent 不代签**）。
+  - 自检：`bash build.sh` → **136 通过 / 0 失败（执行 135/135）**，条数闸门未变（本轮为 action 注册与流资产新增，未改断言）。
+
+## 2026-10-06
+
+- **`drama-episode-refs/v1`（带参考图出片标准链）挂上必经门禁 `g0 = gates.pictureRefs` —— 事故左移，补上"参考图静默丢失"的另一半成因**：2026-10-06 某 12 镜竖屏预告片，提示词全部引用 `<Picture 2>`（＝起始帧/开局构图），每镜却只绑了 1 张角色定妆照 ⇒ 起始帧从未进入 ref_images，ComfyUI **照常返回 success**、产物照常落盘、全链照常 PASS。当日已在 G0（`gates.storyboard`）加第 ⑤ 判据并扩自检 134→135 条；但本轮追查发现**该流压根没调 G0**——它当时只有 `creative`（素材存在性）＋ `gen`，storyboard 零门禁，事故正是从这条路走出去的。故新增动作 `gates.pictureRefs`（`StoryboardGate.checkPictureRefs`）＝把第 ⑤ 判据单独可调用，并在标准流里加必经阶段 `g0`（进 `required`，`gen` 的 waits 由 `stage.creative.done` 改为 `stage.g0.done`）。**选型为什么不是直接挂完整 `gates.storyboard`**：完整 G0 还要求 `charsDir`/`scenesDir` 的路径绑定与逐镜 `visualBasis`（协议 v2），而用 refs 流的现存项目这两条数据都不成立（实点：2 条 profile 共 39 镜**全无 visualBasis**、两条 profile 均未配这两个目录）——硬挂会让它们开工第一秒被 `@paths.charsDir 未绑定` 与「缺 visualBasis」挡死，那是**措施漂移**（把作业关在门外）不是加固。专项门禁**新增路径依赖为零**（只吃 `@paths.storyboard`，本流 creative/gen 已强制绑定它），判据代码与 G0 同源（共用私有 `pictureErrors` 单一真源，两个入口不可能分叉成两种口径——而参考图丢失恰恰是"不报错"的那类故障，口径分叉即防线失效）。三态语义与 G0 一致（用了 `<Picture N>` 才判；未用记 N/A，不假装核过）。刻意：允许跳过的唯一方式是项目 profile 里显式落笔 `flow.args.g0.requirePictureRefs=false` 留痕，不许默默拆掉）。
+- **上面这条改动的双项目实证（不靠 README 自证）**：同一版 Czech11 对两条真实 profile 各跑一次 `--only g0`（只读 JSON，零 GPU 副作用）——事故项目 **12 镜全部 FAIL 且逐镜点名缺哪一张**（4 镜标 `(起始帧)`、另有 2 镜缺 Picture 3、2 镜缺 Picture 4，比人工抽帧时"只看到起始帧"更全）；另一条 27 镜 profile **PASS**（未用 `<Picture N>` 语法 → 判据不适用，不得误伤）。对照组：标准守门输出 `[GUARD] ACCEPT mode=standard-flow flow=drama-episode-refs/v1 stages=3`。自检扩至 **135 条，136 通过 0 失败**。
+
 ## 2026-10-05
 
 - **GPU 空转守卫 `gpuIdleGuard`（RunRegistry）＋哨兵 `--gpuIdleLimit 30`（0=禁用）**：起因是红灯 run 结束后，旧口径遗留任务仍在 ComfyUI 里 LoRA 错误循环空烧 GPU 2.8h 零产出——「红灯转人工」≠ 允许 GPU 无主空转。三判据**全过才动手**（防误伤多项目共用 ComfyUI）：①红灯超时限（FAILED run 的 endedAt 距今 > limit，时间戳坏=不算证据宁不动手）；②本 runsRoot 下无活跃 run（RUNNING+锁被持=活跃不动；RUNNING+锁空闲=死残留放行；锁判不了=保守当活跃绝不动 GPU）；③ComfyUI /queue running+pending>0。动作=POST /interrupt＋POST /queue clear；HTTP 异常一律按「不触发，下轮再试」。ensure 分支里**守卫先于 profiles 扫描**（先清遗留垃圾再拉续跑，否则续跑新任务排在垃圾后多空转一轮）。

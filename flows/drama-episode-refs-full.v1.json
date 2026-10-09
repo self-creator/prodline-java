@@ -1,0 +1,260 @@
+{
+  "_schema": "prodline-java/flow-template/v1",
+  "_note": "带参考图出片『全链』标准流（H3 refs 出片 + 逐帧监测 + 搬运H3场景音/对白 + 合片 + 整片超分 + 规整 + 空放大验收 + 交付门禁）。从标准工作流截取适配：gen 取 drama-episode-refs/v1（h3native.generateBatch，refMap/propRefMap/propRefMap2 由 profile 注入）、qc 取项目侧 _qc_frames.py（用户定义的『第一集做完了要做逐帧监测』落地：gen 之后、合片/超分之前，逐镜查黑帧/静帧/冻结，坏镜即 FAIL 挡在合片前）、合片取 drama-episode.v1 的 edit.assemble、超分/验收取 trailer/v1 的 upscale 链路。严格遵循『生成→逐帧监测→合片→整片超分』顺序（用户纠偏②）。所有动作均为引擎原生或能力仓库/项目侧通用脚本，flow 只引用 @@paths.*，换 profile 即复用到任意集/项目。⚠ 关于『混音/语音操作』：用户明确要求不做任何语音合成/配音/混音（『混音也不需要，出片会出场景音与对白，不需要做任何语音操作』）。本流不含任何 TTS/配音/混音合成环节；muxaudio 阶段只是把 H3 已出的『场景音+对白』（分散在各镜 -audio.mp4 的音轨）按剪辑单拼成一条整音轨，纯 ffmpeg concat 搬运、aac copy、零重编码、零语音操作——这正是预告片成片含声音（天师府预告片_1080交付版.mp4 带 aac 音轨）的同一做法，静音版（吃了吗…无声.mp4）才是没做这步的对照。edit.assemble 原生硬要求单个音轨文件，故合片前必须先拼好。",
+  "name": "drama-episode-refs-full",
+  "version": "v1",
+  "title": "带参考图出片全链标准流：创意包→参考图绑定门禁→出片→逐帧监测(_qc_frames)→搬运H3场景音对白(muxaudio)→合片(edit.assemble)→整片超分(comfy)→规整(30fps/码率)→空放大验收(srCheck)→交付门禁(gates.final)",
+  "required": [
+    "creative",
+    "g0",
+    "gen",
+    "qc",
+    "muxaudio",
+    "assemble",
+    "upscale",
+    "normalize",
+    "srcheck",
+    "final"
+  ],
+  "extendAllow": [],
+  "stages": [
+    {
+      "id": "creative",
+      "action": "gates.requires",
+      "args": {
+        "requires": [
+          "@paths.storyboard",
+          "@paths.h3Template"
+        ]
+      },
+      "_note": "创意内容包存在性检查（风险前移，不烧卡）。缺项即 FAIL 并列出缺失清单",
+      "waits": []
+    },
+    {
+      "id": "g0",
+      "action": "gates.pictureRefs",
+      "args": {
+        "storyboard": "@paths.storyboard",
+        "requirePictureRefs": true
+      },
+      "_note": "参考图绑定门禁：提示词引用的每个 <Picture N> 必须逐张有绑定，缺一张即 FAIL（gen 前揭穿静默丢参考图）",
+      "waits": [
+        "stage.creative.done"
+      ]
+    },
+    {
+      "id": "gen",
+      "action": "h3native.generateBatch",
+      "args": {
+        "comfyUrl": "@paths.comfyUrl",
+        "templatePath": "@paths.h3Template",
+        "storyboard": "@paths.storyboard",
+        "outputDir": "@paths.comfyOutputDir",
+        "width": 576,
+        "height": 1024,
+        "skipExisting": true,
+        "skipMinBytes": 500000,
+        "timeoutSec": 3600,
+        "pollSec": 20,
+        "requireVars": [
+          "WIDTH",
+          "HEIGHT",
+          "LENGTH"
+        ]
+      },
+      "_note": "H3 原生批量出片（实测产物 576x1024@24fps，主文件无音轨、音轨在 -audio.mp4）。refMap/propRefMap/propRefMap2/prefix/seedBase/only 由 profile 经 flow.args.gen 注入；propTemplatePath/propTemplatePath3 同理。skipExisting 复用已产片段（演示 1/6/10 与全量 15 镜都走同一流）。",
+      "waits": [
+        "stage.g0.done"
+      ]
+    },
+    {
+      "id": "qc",
+      "action": "exec.run",
+      "args": {
+        "cmd": [
+          "@paths.python",
+          "@paths.qcScript",
+          "--dir",
+          "@paths.clipsDir",
+          "--prefix",
+          "@paths.clipPrefix",
+          "--suffix",
+          "@paths.clipSuffix",
+          "--out",
+          "@paths.qcJson"
+        ],
+        "timeoutSec": 600,
+        "expectExists": [
+          "@paths.qcJson"
+        ]
+      },
+      "_note": "★逐帧监测（用户原话『第一集做完了要做逐帧监测』的落地，_qc_frames.py 自身 docstring 即此句）：gen 之后、合片/超分之前。逐镜查『能否打开/帧数够/非全黑/非静帧冻结』——坏镜退出码1→本阶段 FAIL，把坏镜挡在合片前（避免白烧超分 GPU）。纯 cv2、参数化、零硬编码、零语音操作。非超分后步骤。",
+      "waits": [
+        "stage.gen.done"
+      ]
+    },
+    {
+      "id": "muxaudio",
+      "action": "exec.run",
+      "args": {
+        "cmd": [
+          "@paths.python",
+          "@paths.mixAudioScript",
+          "--edl",
+          "@paths.edl",
+          "--dir",
+          "@paths.clipsDir",
+          "--prefix",
+          "@paths.clipPrefix",
+          "--audio-suffix",
+          "@paths.audioSuffix",
+          "--ffmpeg",
+          "@paths.ffmpeg",
+          "--out",
+          "@paths.mixedAudio"
+        ],
+        "timeoutSec": 600,
+        "expectExists": [
+          "@paths.mixedAudio"
+        ]
+      },
+      "_note": "★搬运 H3 已出的『场景音+对白』：按剪辑单从各镜 -audio.mp4 抽取 [i:a] 音轨 ffmpeg concat 拼成整条音轨。这是『搬运』不是『混音/语音合成』——aac copy 直拼、不重编码、不做 TTS/配音/混音合成。edit.assemble 原生硬要求单个音轨文件，而 H3 音轨分散在各镜 -audio.mp4，故合片前必须先拼好（预告片成片带声音即此步所为；用户明确『不做任何语音操作』，本步零语音操作）。",
+      "waits": [
+        "stage.qc.done"
+      ]
+    },
+    {
+      "id": "assemble",
+      "action": "edit.assemble",
+      "args": {
+        "edl": "@paths.edl",
+        "clipsDir": "@paths.clipsDir",
+        "clipPrefix": "@paths.clipPrefix",
+        "clipSuffix": "@paths.clipSuffix",
+        "audio": "@paths.mixedAudio",
+        "ffmpeg": "@paths.ffmpeg",
+        "out": "@paths.assembledRaw"
+      },
+      "_note": "按剪辑单重编码拼接视频（strip 各镜音轨，仅拼画面）→ 再把 muxaudio 拼好的整条音轨 mux 上去 → assembledRaw（576x1024@24fps，含音轨）。合片在超分之前（纠偏②）。edit.assemble 原生先 concat 画面、再 mux 单个 audio 文件，故上游必须有 muxaudio 产出的单音轨。",
+      "waits": [
+        "stage.muxaudio.done"
+      ]
+    },
+    {
+      "id": "upscale",
+      "action": "exec.run",
+      "args": {
+        "cmd": [
+          "@paths.python",
+          "@paths.upscaleScript",
+          "--in",
+          "@paths.assembledRaw",
+          "--out",
+          "@paths.assembledSr",
+          "--scale",
+          "4",
+          "--tile",
+          "512"
+        ],
+        "env": [
+          "UPSCALE_PROVIDER=@paths.upscaleProvider"
+        ],
+        "timeoutSec": 7200,
+        "expectExists": [
+          "@paths.assembledSr"
+        ]
+      },
+      "_note": "整片超分（comfy RealESRGAN）：视频进视频出一步到 1080x1920@24fps（保留源帧率），自动码率≈4.8Mbps（低于红果门槛，由下一步 normalize 抬到≥5500）。整片一次性，禁止单镜超分（纠偏②）。comfy 臂不保留音轨，音轨在 normalize 阶段从 assembledRaw 重新 mux。",
+      "waits": [
+        "stage.assemble.done"
+      ]
+    },
+    {
+      "id": "normalize",
+      "action": "exec.run",
+      "args": {
+        "cmd": [
+          "@paths.ffmpeg",
+          "-y",
+          "-i",
+          "@paths.assembledSr",
+          "-i",
+          "@paths.assembledRaw",
+          "-filter_complex",
+          "[0:v]fps=30[v]",
+          "-map",
+          "[v]",
+          "-map",
+          "1:a",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "medium",
+          "-b:v",
+          "8000k",
+          "-maxrate",
+          "12000k",
+          "-bufsize",
+          "16000k",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-movflags",
+          "+faststart",
+          "@paths.expectedFinal"
+        ],
+        "timeoutSec": 1200,
+        "expectExists": [
+          "@paths.expectedFinal"
+        ]
+      },
+      "_note": "规整（交付规格硬门槛，非优化）：视频帧率 24→30fps（红果规格要求≥30fps）、视频码率≥5500kbps、并把 assembledRaw 的音轨 mux 回来 → 交付件 expectedFinal（1080x1920@30fps，含音轨）。这是超分后唯一的『处理』步骤，非逐帧扫描。音画总时长一致（都是各镜时长之和），交付门禁据此判音画对齐。",
+      "waits": [
+        "stage.upscale.done"
+      ]
+    },
+    {
+      "id": "srcheck",
+      "action": "upscale.srCheck",
+      "args": {
+        "raw": "@paths.assembledRaw",
+        "delivered": "@paths.expectedFinal",
+        "python": "@paths.python",
+        "pluginsDir": "@paths.upscalePluginsDir",
+        "projectRoot": "@paths.projectRoot",
+        "specW": 1080,
+        "specH": 1920,
+        "specFpsMin": 30,
+        "specKbpsMin": 5500
+      },
+      "_note": "空放大验收（沿用 trailer/v1 的验收环节）：raw(576x1024) vs 交付件(1080x1920) 回缩 PSNR 统计比对——证明真 GAN 超分、非插值空放大。同时按 specW/H/FpsMin/KbpsMin 做规格体检。是统计判据，非逐帧黑/静帧扫描。默认走规格体检（1080x1920/≥30fps/≥5500kbps）。",
+      "waits": [
+        "stage.normalize.done"
+      ]
+    },
+    {
+      "id": "final",
+      "action": "gates.final",
+      "args": {
+        "video": "@paths.expectedFinal",
+        "audio": "@paths.mixedAudio",
+        "ffmpeg": "@paths.ffmpeg",
+        "toleranceSec": 0.5,
+        "expectResolution": "1080x1920",
+        "storyboard": "@paths.storyboard",
+        "charRefsDir": "@paths.charRefsDir"
+      },
+      "_note": "交付门禁：音画时长差≤0.5s、分辨率=1080x1920、素材版本戳（未配 expected 则 UNVERIFIED 不 FAIL）。字幕/whisper 未配记 UNVERIFIED（待后续补）。audio 取 muxaudio 拼好的整音轨（H3 场景音+对白），与视频总时长一致。",
+      "waits": [
+        "stage.srcheck.done"
+      ]
+    }
+  ]
+}

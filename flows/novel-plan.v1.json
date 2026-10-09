@@ -1,0 +1,57 @@
+{
+ "_schema": "prodline-java/flow-template/v1",
+ "_note": "标准编排资产（系统侧，受仓库管控）：剧本/小说『大纲阶段』。机器自检 → 人工签核，两道卡点串联。项目只能引用本流并填 paths，不得改写结构。",
+ "name": "novel-plan",
+ "version": "v1",
+ "title": "大纲阶段：机器自检（字数/必备小节）→ 人工审核门禁（验收单+指纹比对），未签核即卡住",
+ "required": [
+  "outline",
+  "approval"
+ ],
+ "extendAllow": [
+  "archive"
+ ],
+ "stages": [
+  {
+   "id": "outline",
+   "action": "gates.outline",
+   "args": {
+    "outline": "@paths.outline",
+    "minChars": 800,
+    "requiredSections": [
+     "一句话",
+     "主线",
+     "人物",
+     "钩子",
+     "分集"
+    ]
+   },
+   "_note": "机器自检：文件存在 + 中文字数达标 + 必备小节关键词齐全。缺一即 FAIL——大纲没锁死之前，下游任何产出都是白费。requiredSections 是本流的默认口径（一句话/主线/人物/钩子/分集），项目侧可在 profile 的 flow.args.outline 里覆盖。⚠ 能力边界：只有 outline 这类**字符串路径**走 @paths 引用；minChars（数字）与 requiredSections（数组）必须写成**字面量**——引擎 @paths 深替换只对字符串生效，引用数组会变成 '[a, b]' 字符串并让插件抛错（2026-10-08 实测）。插件侧已兼容分隔字符串写法，两者可用。",
+   "waits": []
+  },
+  {
+   "id": "approval",
+   "action": "gates.approval",
+   "args": {
+    "approvalFile": "@paths.approvalFile",
+    "subject": "@paths.outline",
+    "requireItems": [
+     "主线立得住",
+     "人物动机成立",
+     "钩子达标",
+     "分集节奏合规",
+     "爽点密度达标",
+     "合规通过",
+     "可拍性评估"
+    ],
+    "allowStates": [
+     "APPROVED"
+    ]
+   },
+   "_note": "人工审核门禁（本流的核心阶段）：验收单不存在 → 流程停在这里等人工签核；验收单存在但 state≠APPROVED / reviewer 为空 / 勾选项没打满 / ★subject 指纹与验收单记录不符（审完又改过）→ 全部 FAIL。指纹比对是『卡住』的实质：没有它，人审完随手改一版，凭据照样是绿的。requireItems 是本流的默认验收项，项目侧可在 flow.args.approval 覆盖。",
+   "waits": [
+    "stage.outline.done"
+   ]
+  }
+ ]
+}

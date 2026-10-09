@@ -10,7 +10,9 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 
 /**
@@ -44,7 +46,7 @@ public final class StoryboardGate {
         boolean requireBasis = Json.boolOr(args, "requireVisualBasis", true);
         boolean requirePictureRefs = Json.boolOr(args, "requirePictureRefs", true);
         long framesDefault = Json.longOr(args, "framesDefault", 96);
-        int pictureChecked = 0, pictureNa = 0;
+        int[] picStat = new int[2];                // {0}=判据实际执行镜数，{1}=判据不适用镜数
         Map<String, Object> out = new LinkedHashMap<>();
         List<String> errors = new ArrayList<>();
 
@@ -68,6 +70,14 @@ public final class StoryboardGate {
         // ②③ 逐镜质量
         List<Object> shots = Json.arr(sb, "shots");
         if (shots.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "shots 为空"));
+        // ★ only 范围过滤（可选）：与 h3native.generateBatch 的 only 同口径 —— 门禁范围=工作范围。
+        //   起因 2026-10-07：只重跑 3 镜时，其余 9 镜（成片已在库、属"带病收录"的历史镜）会把 g0 整体拦红，
+        //   重跑被无谓阻塞。给了 only 就只检这些镜，并在输出里显式写明检查范围（不许看起来像全量核过）。
+        Set<Long> only = new LinkedHashSet<>();
+        for (Object o : Json.arrOr(args, "only")) {
+            try { only.add(Long.parseLong(String.valueOf(o).trim())); }
+            catch (NumberFormatException e) { /* 非数字项忽略，与 generateBatch 的 only 口径一致 */ }
+        }
         int i = 0;
         for (Object o : shots) {
             i++;
@@ -77,6 +87,8 @@ public final class StoryboardGate {
                 continue;
             }
             Map<String, Object> shot = castMap(mm);
+            long id = Json.longOr(shot, "id", 0);
+            if (!only.isEmpty() && !only.contains(id)) continue;
             String visual = String.valueOf(shot.getOrDefault("visual", "")).trim();
             if (visual.isEmpty()) errors.add("shot " + i + ": visual 为空");
             if (Json.longOr(shot, "frames", framesDefault) <= 0) errors.add("shot " + i + ": frames<=0");
@@ -84,36 +96,7 @@ public final class StoryboardGate {
                 errors.add("shot " + i + ": 缺 visualBasis（60号协议v2：视觉依据必填）");
             }
             // ⑤ 参考图槽位齐备（<Picture N> 必须逐张有绑定图；缺 = 静默丢参考图）
-            if (requirePictureRefs) {
-                List<Integer> pics = pictureRefs(visual);
-                if (pics.isEmpty()) {
-                    pictureNa++;
-                } else {
-                    pictureChecked++;
-                    int actual = Json.arrOr(shot, "refs_all").size();
-                    int max = 0;
-                    for (int p : pics) if (p > max) max = p;
-                    // 编号须为连续的 1..max：断层说明提示词写错了号（N 与实际图对不上位）
-                    boolean contiguous = true;
-                    for (int n = 1; n <= max; n++) if (!pics.contains(Integer.valueOf(n))) contiguous = false;
-                    if (!contiguous) {
-                        errors.add("shot " + i + ": <Picture N> 编号不连续 " + pics + "（须为 1.." + max
-                                + "，否则 N 与绑定图对不上位）");
-                    }
-                    if (max > actual) {
-                        StringBuilder miss = new StringBuilder();
-                        for (int n = actual + 1; n <= max; n++) {
-                            if (miss.length() > 0) miss.append('/');
-                            miss.append("Picture ").append(n);
-                            // 最后一号通常是「起始帧/开局构图」——单独点名，避免被当成普通出戏参考漏改
-                            if (n == max && isOpeningFrame(visual, n)) miss.append("(起始帧)");
-                        }
-                        errors.add("shot " + i + ": 缺参考图绑定 —— 提示词引用 <Picture 1.." + max
-                                + ">，实际只绑 " + actual + " 张；未绑定：" + miss
-                                + "（ComfyUI 会照常出片并 success ⇒ 参考图静默丢失，必须在这里拦）");
-                    }
-                }
-            }
+            errors.addAll(pictureErrors(shot, i, visual, requirePictureRefs, picStat));
         }
 
         // ④ 素材实存（角色卡 / 场景库）
@@ -174,8 +157,9 @@ public final class StoryboardGate {
 
         out.put("shots", i);
         out.put("chars", chars.size());
+        out.put("checkedScope", only.isEmpty() ? "全部 " + i + " 镜" : ("only=" + only + "（其余镜不在本次工作范围，未检）"));
         out.put("pictureRefCheck", requirePictureRefs
-                ? ("checked=" + pictureChecked + " 镜（另有 " + pictureNa + " 镜未使用 <Picture N> 语法，判据不适用）")
+                ? ("checked=" + picStat[0] + " 镜（另有 " + picStat[1] + " 镜未使用 <Picture N> 语法，判据不适用）")
                 : "OFF（requirePictureRefs=false）");
         if (!errors.isEmpty()) {
             out.put("errors", errors);
@@ -191,6 +175,122 @@ public final class StoryboardGate {
         }
         out.put("storyboardStamp", stamp);
         return Capability.ActionResult.pass(out);
+    }
+
+    /**
+     * gates.pictureRefs —— **参考图绑定专项门禁**（`<Picture N>` 缺图即 FAIL）。
+     *
+     * <p>为什么要有这个独立入口：`drama-episode-refs/v1`（带参考图的 H3 原生出片流）此前只有 creative
+     * 素材存在性检查、**没有任何 storyboard 门禁** ⇒ 2026-10-06 天师预告片 12 镜全部引用
+     * `<Picture 2>`（=起始帧构图）却每镜只绑 1 张定妆照，ComfyUI 照常返回 success、
+     * 产物照常落盘、全链照常 PASS ⇒ **一张参考图静默丢失**，模型只能靠文字猜开局构图。
+     *
+     * <p>为什么不是直接给它挂完整的 {@code gates.storyboard}：完整 G0 还要求 charsDir/scenesDir
+     * **路径绑定**与逐镜 visualBasis（协议 v2）。refs 流现存项目这两条数据都不成立
+     * （实测：refs 流现存两个项目共 39 镜**均无 visualBasis**、两条 profile 均未配这两个目录）——
+     * 硬挂的结果是老项目在开工第一秒被 `@paths.charsDir 未绑定` 与「缺 visualBasis」挡死，
+     * 那是**措施漂移**（把整批作业挡在门外）而不是加固。故开出这条只跑第⑤判据的专用门禁：
+     * 新增路径依赖为零（只吃 `@paths.storyboard`，本流 creative/gen 已强制绑定该键），
+     * 判据代码与 G0 同源（共用 {@link #pictureErrors}），强度不打折。三态语义与 G0 完全一致。
+     */
+    public static Capability.ActionResult checkPictureRefs(Map<String, Object> args) {
+        String sbPath = Json.strOr(args, "storyboard", null);
+        if (sbPath == null || sbPath.isBlank()) {
+            return Capability.ActionResult.fail(Map.of("why", "缺少必填参数 storyboard"));
+        }
+        boolean requirePictureRefs = Json.boolOr(args, "requirePictureRefs", true);
+        int[] stat = new int[2];
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<String> errors = new ArrayList<>();
+
+        Map<String, Object> sb;
+        try {
+            sb = Json.parseObj(Files.readString(Path.of(sbPath)));
+        } catch (Exception e) {
+            return Capability.ActionResult.fail(Map.of("why", "分镜表读取/解析失败: " + e));
+        }
+        List<Object> shots = Json.arr(sb, "shots");
+        if (shots.isEmpty()) return Capability.ActionResult.fail(Map.of("why", "shots 为空（没有镜可验）"));
+        // ★ only 范围过滤（与 check() 同一口径）：门禁范围=工作范围；输出显式写明检查范围。
+        Set<Long> only = new LinkedHashSet<>();
+        for (Object o : Json.arrOr(args, "only")) {
+            try { only.add(Long.parseLong(String.valueOf(o).trim())); }
+            catch (NumberFormatException e) { /* 非数字项忽略 */ }
+        }
+        int i = 0;
+        for (Object o : shots) {
+            i++;
+            if (!(o instanceof Map<?, ?> mm)) {
+                errors.add("shot " + i + ": 元素不是对象（分镜表结构非法）: " + clip(o));
+                continue;
+            }
+            Map<String, Object> shot = castMap(mm);
+            long id = Json.longOr(shot, "id", 0);
+            if (!only.isEmpty() && !only.contains(id)) continue;
+            String visual = String.valueOf(shot.getOrDefault("visual", "")).trim();
+            if (visual.isEmpty()) errors.add("shot " + i + ": visual 为空（没有提示词无从谈参考图）");
+            errors.addAll(pictureErrors(shot, i, visual, requirePictureRefs, stat));
+        }
+        out.put("shots", i);
+        out.put("checkedScope", only.isEmpty() ? "全部 " + i + " 镜" : ("only=" + only + "（其余镜不在本次工作范围，未检）"));
+        out.put("pictureRefCheck", requirePictureRefs
+                ? ("checked=" + stat[0] + " 镜（另有 " + stat[1] + " 镜未使用 <Picture N> 语法，判据不适用）")
+                : "OFF（requirePictureRefs=false）");
+        if (!errors.isEmpty()) {
+            out.put("errors", errors);
+            out.put("why", "参考图绑定未过（" + errors.size() + " 项）——不进 gen：缺一张就是少一张参考图");
+            return Capability.ActionResult.fail(out);
+        }
+        String stamp = md5(Path.of(sbPath));
+        if (stamp == null) {
+            out.put("why", "分镜表素材版本戳计算失败（不可读，不许当作已验收）: " + sbPath);
+            return Capability.ActionResult.fail(out);
+        }
+        out.put("storyboardStamp", stamp);
+        return Capability.ActionResult.pass(out);
+    }
+
+    /**
+     * ⑤ `<Picture N>` ↔ `refs_all` 绑定判据 —— **单一真源**。
+     *
+     * <p>抽成独立方法是因为它现在被两个入口共用：完整 G0（{@link #check}）与参考图出片流的
+     * 专项门禁（{@link #checkPictureRefs}）。同一条判据若在各入口各写一份，迟早分叉成两种口径
+     * （一处 FAIL 一处 PASS），而参考图丢失恰恰是**不会报错**的那类故障，分叉即防线失效。
+     *
+     * @param visual              该镜提示词（已 trim）
+     * @param stat                统计出参 int[2]：{0}=判据实际执行的镜数，{1}=判据不适用的镜数
+     * @return 该镜的判据错误（空 = 通过）；缺图时最后一号若为起始帧会单独点名
+     */
+    private static List<String> pictureErrors(Map<String, Object> shot, int idx, String visual,
+                                              boolean requirePictureRefs, int[] stat) {
+        List<String> errs = new ArrayList<>();
+        if (!requirePictureRefs) return errs;
+        List<Integer> pics = pictureRefs(visual);
+        if (pics.isEmpty()) { stat[1]++; return errs; }   // 未用 <Picture N> 语法：判据不适用，不假装核过
+        stat[0]++;
+        int actual = Json.arrOr(shot, "refs_all").size();
+        int max = 0;
+        for (int p : pics) if (p > max) max = p;
+        // 编号须为连续的 1..max：断层说明提示词写错了号（N 与实际图对不上位）
+        boolean contiguous = true;
+        for (int n = 1; n <= max; n++) if (!pics.contains(Integer.valueOf(n))) contiguous = false;
+        if (!contiguous) {
+            errs.add("shot " + idx + ": <Picture N> 编号不连续 " + pics + "（须为 1.." + max
+                    + "，否则 N 与绑定图对不上位）");
+        }
+        if (max > actual) {
+            StringBuilder miss = new StringBuilder();
+            for (int n = actual + 1; n <= max; n++) {
+                if (miss.length() > 0) miss.append('/');
+                miss.append("Picture ").append(n);
+                // 最后一号通常是「起始帧/开局构图」——单独点名，避免被当成普通出戏参考漏改
+                if (n == max && isOpeningFrame(visual, n)) miss.append("(起始帧)");
+            }
+            errs.add("shot " + idx + ": 缺参考图绑定 —— 提示词引用 <Picture 1.." + max
+                    + ">，实际只绑 " + actual + " 张；未绑定：" + miss
+                    + "（ComfyUI 会照常出片并 success ⇒ 参考图静默丢失，必须在这里拦）");
+        }
+        return errs;
     }
 
     /**

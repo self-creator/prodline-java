@@ -1,11 +1,11 @@
 {
-  "_note": "Qwen-Image-Edit-2509 非蒸馏完整采样版（2026-10-06）：去掉 Lightning-8steps LoRA，与 qwen_edit_txt2img.json 唯一区别是 ms 的 model 直连 unet。",
+  "_note": "Qwen-Image-Edit-2509 非蒸馏完整采样版（2026-10-06）：去掉 Lightning-8steps LoRA，与 qwen_edit_txt2img.json 唯一区别是 ms 的 model 直连 unet。2026-10-07：LoadImage 改 $SRCIMAGE 槽位（图生图参考图由 profile srcImage+comfyInputDir 注入，插件负责拷贝）——此前硬编码 img2img_src.png 导致身份串图（出的颜良实为上次试验残留的藤原凛）。",
   "_params": "steps 20 / cfg 3.5 / euler / simple / shift 3.0（与 qwen_image_full_txt2img 同套验证参数）；768×1344 约 14s/步，20步≈5-6分钟",
   "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": "$CKPT", "weight_dtype": "default"}},
   "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "type": "qwen_image", "device": "default"}},
   "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_vae.safetensors"}},
   "ms": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["unet", 0], "shift": 3.0}},
-  "img": {"class_type": "LoadImage", "inputs": {"image": "img2img_src.png"}},
+  "img": {"class_type": "LoadImage", "inputs": {"image": "$SRCIMAGE"}},
   "pos": {"class_type": "TextEncodeQwenImageEdit", "inputs": {"clip": ["clip", 0], "prompt": "$PROMPT", "vae": ["vae", 0], "image": ["img", 0]}},
   "neg": {"class_type": "TextEncodeQwenImageEdit", "inputs": {"clip": ["clip", 0], "prompt": "$NEGATIVE", "vae": ["vae", 0], "image": ["img", 0]}},
   "latent": {"class_type": "EmptySD3LatentImage", "inputs": {"width": $WIDTH, "height": $HEIGHT, "batch_size": 1}},
