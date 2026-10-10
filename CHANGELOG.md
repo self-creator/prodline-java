@@ -3,6 +3,10 @@
 > 本文件承接特性与修复的历史记录（README 只保留特性与操作手册）。
 > 协议面文件，同样受自检 T20 洁净约束（零盘符、零具体项目名）。
 
+## 2026-10-10
+
+- **超分双 provider 固化进标准流 + ncnn 臂提速（实跑事故修复，天师 EP01 交付实测触发）**：① `upscale.py` 的 `_run_ncnn` 由**逐帧调 exe**（每次调用含进程启动开销，实测 ~4.9s/帧）改为**目录批量**（实测 ~3.0s/帧，576×1024→×4 Vulkan），输出文件名保持 `f_*.png` 一致、下游帧数校验不变，失败 fail-closed；② 标准流（`drama-episode-refs-full/v1`、`novel-adapt/v1`）upscale 阶段 env 通道补齐 `UPSCALE_BIN/UPSCALE_MODEL=@paths.*`（引擎 per-stage env 本就为此设计，此前只通了 PROVIDER 一键），`timeoutSec` 7200→10800——comfy 路整片超分实测 198 分钟（96 帧分块×9 分钟），7200s 上限必撞线（实跑在第 12/22 段被兜底杀掉，退出码 -999）；③ 两条运维坑写进流内 `_note` 与本日志：**运行时读 `out/flows/`（build.sh 从 `flows/` 拷贝），改流程 JSON 必须同步 cp，否则改动静默不生效**；**ncnn `-n` 模型名必须与本机包内 models/ 下的实际文件名完全一致**（`RealESRGAN_x4plus` 会被拼成不存在的 `RealESRGAN_x4plus.param` 直接 `_wfopen failed`，本机包实名是小写连字符 `realesrgan-x4plus`）。profile 侧选型只改 `paths.upscaleProvider`（comfy|ncnn）+ 两个机器路径，不改代码。
+
 ## 2026-10-09
 
 - **双模块化标准流 + 事件图谱门禁（借鉴开源短剧工作台 Toonflow 的可取设计，GitHub 调研对比报告 2026-10-09）**：把创作链拆成两个有机器契约的模块——① 新标准流 `novel-writing/v1`（创意→小说）：创意包→大纲自检→人工签核→成稿→字数/污染/钩子三道门禁→**收官强制产出章节事件图谱**（`novel-events.json`，结构机判：events 非空/id 唯一/chapter 正整数）；② 新标准流 `novel-adapt.v1`（小说→成片，单集）：开工必验**模块间交接物**——`gates.eventGraph`（新 action）核验分镜溯源：每镜 `events` 引用必须落在图谱内、缺声明或引到不存在 id 都 FAIL（「改编自哪段」从口说变成机器可查证据链）；可选 `episodePlan` 分集地图模式：每个事件要么分给某集、要么显式 drop，悬空即 FAIL（与剪辑单「没用的必须交代」同哲学），同事件分两集（重复改编）也 FAIL。③ `gates.approval` 复用为 **reviewer 回路**（novel-adapt 可选 `review` 阶段）：成片 SHA-256 指纹签核，regen 后凭据自动失效——「AI 产出未经人验收不得外发」的机判落点。④ `gates.referenceGraph` 输出补 **relations 边表**（shot→char 台词边 / clip→shot）入台账：镜头↔角色↔剪辑单关系从「校验过就扔」变成机器可查图数据（关系级查询/断链检测的地基）。⑤ 校正 README 能力计数为机判口径（T44 实测 25 插件/97 action，原文 24/92 已过期）。自检 135→147 全绿（T48 十二断言：图谱结构×4/分镜溯源×3/分集地图×3/双流在册×2；两条新流同时被 T44 全流 lint 自动覆盖）。刻意不做：无限画布 GUI、供应商可编程沙盒——创作交互归 agent 会话，引擎只管机器契约。（本次）

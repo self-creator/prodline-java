@@ -249,9 +249,11 @@
      "512"
     ],
     "env": [
-     "UPSCALE_PROVIDER=@paths.upscaleProvider"
+     "UPSCALE_PROVIDER=@paths.upscaleProvider",
+     "UPSCALE_BIN=@paths.ncnnBin",
+     "UPSCALE_MODEL=@paths.ncnnModel"
     ],
-    "timeoutSec": 7200,
+    "timeoutSec": 10800,
     "expectExists": [
      "@paths.assembledSr"
     ]
