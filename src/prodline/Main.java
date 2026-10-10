@@ -85,6 +85,8 @@ public final class Main {
             case "verify" -> verifyCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "board" -> boardCmd(argValue(a, "--profile"), argValue(a, "--runDir"));
             case "init" -> initCmd(a);
+            case "template" -> templateCmd(a);
+            case "check" -> checkCmd(a);
             case "flows" -> { printAvailableFlows("  "); yield 0; }
             case "watch" -> watchCmd(a);
             // help/--help/-h 是**显式**索要帮助 → 0；未知子命令 → 2（清单第 1 条）。
@@ -337,13 +339,27 @@ public final class Main {
 
         Map<String, Object> wf = profile.get("workflow") instanceof Map<?, ?> w0
                 ? new LinkedHashMap<>((Map<String, Object>) w0) : new LinkedHashMap<>();
-        wf.put("stages", StandardFlows.inject(tpl, argOverrides));
+        java.util.Set<String> mount = readMount(flowDecl);
+        wf.put("stages", StandardFlows.inject(tpl, argOverrides, mount));
         profile.put("workflow", wf);
         System.out.println("[GUARD] ACCEPT mode=standard-flow flow=" + name + "/" + tpl.version()
-                + " stages=" + StandardFlows.inject(tpl, Map.of()).size());
+                + " stages=" + StandardFlows.inject(tpl, Map.of(), mount).size());
         System.out.println("[编排守门] 采用标准流 " + name + "/" + tpl.version() + "（"
-                + StandardFlows.inject(tpl, Map.of()).size() + " 阶段）——改结构请改 flows/ 资产，不在 profile 改");
+                + StandardFlows.inject(tpl, Map.of(), mount).size() + " 阶段"
+                + (mount == null ? "" : "，flow.mount 已挂载扩展位: " + mount) + "）——改结构请改 flows/ 资产，不在 profile 改");
         return true;
+    }
+
+    /**
+     * 读 profile.flow.mount（扩展阶段挂载声明，2026-10-09 加）。
+     * 缺省（未声明）返回 null = 全注入（旧行为不变）；声明了就只注入 required ∪ mount。
+     * 见 StandardFlows.inject(Template, Map, Collection) 的注释。
+     */
+    private static java.util.Set<String> readMount(Map<String, Object> flowDecl) {
+        if (flowDecl == null || !(flowDecl.get("mount") instanceof List<?> l)) return null;
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        for (Object x : l) out.add(String.valueOf(x));
+        return out;
     }
 
     /**
@@ -390,7 +406,7 @@ public final class Main {
                 ? (Map<String, Object>) ao : Map.of();
         Map<String, Object> wf = profile.get("workflow") instanceof Map<?, ?> w0
                 ? new LinkedHashMap<>((Map<String, Object>) w0) : new LinkedHashMap<>();
-        wf.put("stages", StandardFlows.inject(tpl, argOverrides));
+        wf.put("stages", StandardFlows.inject(tpl, argOverrides, readMount(flowDecl)));
         profile.put("workflow", wf);
         return profile;
     }
@@ -643,8 +659,140 @@ public final class Main {
         return Capability.ActionResult.PASS.equals(r1.status()) && Capability.ActionResult.PASS.equals(r2.status()) ? 0 : 1;
     }
 
-    private static int boardCmd(String profilePath, String runDirStr) throws Exception {
-        if (profilePath == null || runDirStr == null) {
+    /**
+     * template 命令：从标准 profile 模板生成新项目配置副本（2026-10-09，用户指令
+     * 「引擎中增加标准工作流配置模板，固定的都默认配置上，新项目按标准模板配置即可」）。
+     *
+     * <p>模板放 profiles/templates/<flow>.v1.profile.json（构建拷进 out/profiles/templates，
+     * 与 flows/ 同一套 codeSource 定位法）。生成时解析 JSON 校验合法，然后**扫描并列出全部
+     * 待填占位**（&lt;必填:...&gt; / &lt;按本机改:...&gt;）——不扫就是「模板给了但没人知道要填什么」，
+     * 接入人漏填一个路径就得到一个跑到一半才炸的 run。
+     *
+     * <p>防覆盖：--out 已存在直接报错退出（绝不静默盖掉项目侧已填好的配置）。
+     */
+    /**
+     * prodline check —— 分镜/事件自校验 CLI（2026-10-09，为 web 小说直通前台开的系统契约）。
+     *
+     * <p>外部创作层（ai-drama 前台）LLM 产出 novel-events.json + storyboard JSON 后，
+     * 在给用户确认清单之前先跑本命令：结构/锚点/视觉依据/事件溯源全过才允许给用户看。
+     * 预设两档：
+     * <ul>
+     *   <li>{@code --preset creative}（默认）：创作前置阶段——素材未产，requireVisualBasis/
+     *       requirePictureRefs=false、assetCheck=false（显式 SKIPPED，不冒充已核验）；</li>
+     *   <li>{@code --preset full}：进素材环节后的全量 G0（等价 gates.storyboard 原语义）。</li>
+     * </ul>
+     * 显式传 --require-visual-basis/--require-picture-refs/--asset-check 可逐项覆盖预设。
+     * 退出码：全过=0，有 FAIL/ERROR=1，参数错=2。
+     */
+    private static int checkCmd(String[] a) throws Exception {
+        String sb = argValue(a, "--storyboard");
+        if (sb == null || sb.isBlank()) {
+            System.err.println("用法: prodline check --storyboard <分镜.json> [--events <事件图谱.json>] "
+                    + "[--preset creative|full] [--chars-dir D] [--scenes-dir D]");
+            return 2;
+        }
+        String preset = argValue(a, "--preset") == null ? "creative" : argValue(a, "--preset");
+        boolean full = "full".equalsIgnoreCase(preset);
+        String basis = argValue(a, "--require-visual-basis");
+        String picRefs = argValue(a, "--require-picture-refs");
+        String asset = argValue(a, "--asset-check");
+        java.util.Map<String, Object> args = new java.util.LinkedHashMap<>();
+        args.put("storyboard", sb);
+        args.put("requireVisualBasis", basis != null ? Boolean.parseBoolean(basis) : full);
+        args.put("requirePictureRefs", picRefs != null ? Boolean.parseBoolean(picRefs) : full);
+        args.put("assetCheck", asset != null ? Boolean.parseBoolean(asset) : full);
+        String charsDir = argValue(a, "--chars-dir");
+        String scenesDir = argValue(a, "--scenes-dir");
+        if (charsDir != null) args.put("charsDir", charsDir);
+        if (scenesDir != null) args.put("scenesDir", scenesDir);
+        var sbResult = prodline.plugins.StoryboardGate.check(args);
+        Map<String, Object> report = new java.util.LinkedHashMap<>();
+        report.put("storyboard", sbResult.data());
+        report.put("storyboardStatus", sbResult.status());
+        if (argValue(a, "--events") != null) {
+            java.util.Map<String, Object> evArgs = new java.util.LinkedHashMap<>();
+            evArgs.put("eventsFile", argValue(a, "--events"));
+            if (!sb.isBlank()) evArgs.put("storyboard", sb);
+            var evResult = prodline.plugins.EventGraph.check(evArgs);
+            report.put("events", evResult.data());
+            report.put("eventsStatus", evResult.status());
+        }
+        boolean allPass = prodline.kernel.Capability.ActionResult.PASS.equals(sbResult.status())
+                && (!report.containsKey("eventsStatus")
+                        || prodline.kernel.Capability.ActionResult.PASS.equals(report.get("eventsStatus")));
+        report.put("overall", allPass ? "PASS" : "FAIL");
+        System.out.println(prodline.util.Json.write(report));
+        return allPass ? 0 : 1;
+    }
+
+    private static int templateCmd(String[] a) throws Exception {
+        String flow = argValue(a, "--flow");
+        String out = argValue(a, "--out");
+        if (flow == null || out == null) {
+            System.err.println("用法: template --flow <novel-adapt|...> --out <项目侧profile路径>.json");
+            System.err.println("  模板清单: profiles/templates/；用法说明: profiles/templates/README.md");
+            return 2;
+        }
+        Path tpl = findTemplate(flow + ".v1.profile.json");
+        if (tpl == null) {
+            System.err.println("[template] 找不到模板 " + flow + ".v1.profile.json"
+                    + "（查过 PRODLINE_TEMPLATES / 引擎 profiles/templates / ./profiles/templates）"
+                    + "——可用模板看 profiles/templates/ 目录");
+            return 2;
+        }
+        Path outPath = Path.of(out);
+        if (Files.exists(outPath)) {
+            System.err.println("[template] 目标已存在，拒绝覆盖（防盖掉已填好的配置）：" + outPath.toAbsolutePath());
+            return 2;
+        }
+        String text = Files.readString(tpl, StandardCharsets.UTF_8);
+        // 模板必须是合法 JSON（占位符在值里，不影响解析）——防模板本身腐烂
+        Json.parseObj(text);
+        Files.createDirectories(outPath.toAbsolutePath().getParent());
+        Files.writeString(outPath, text, StandardCharsets.UTF_8);
+        System.out.println("[template] 已生成: " + outPath.toAbsolutePath());
+        System.out.println("[template] 模板来源: " + tpl);
+        List<String> must = placeholders(text, "<必填:");
+        List<String> machine = placeholders(text, "<按本机改:");
+        System.out.println("── 待填占位 " + must.size() + " 项（必填）:");
+        for (String s : must) System.out.println("    " + s);
+        if (!machine.isEmpty()) {
+            System.out.println("── 本机确认 " + machine.size() + " 项（有默认值，换机器时核对）:");
+            for (String s : machine) System.out.println("    " + s);
+        }
+        System.out.println("[template] 填完后: prodline doctor --profile <此文件> 逐项体检（MISS=没填/路径不对）");
+        System.out.println("[template] 用法说明: profiles/templates/README.md");
+        return 0;
+    }
+
+    /** 模板定位：env PRODLINE_TEMPLATES → 引擎 codeSource 相对 profiles/templates → cwd 相对。 */
+    static Path findTemplate(String fileName) {
+        String env = System.getenv("PRODLINE_TEMPLATES");
+        if (env != null && !env.isBlank()) {
+            Path p = Path.of(env).resolve(fileName);
+            if (Files.isRegularFile(p)) return p;
+        }
+        try {
+            Path code = Path.of(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path base = Files.isDirectory(code) ? code : code.getParent();
+            Path p = base.resolve("profiles").resolve("templates").resolve(fileName);
+            if (Files.isRegularFile(p)) return p;
+        } catch (Exception ignore) { }
+        Path cwd = Path.of("profiles").resolve("templates").resolve(fileName);
+        return Files.isRegularFile(cwd) ? cwd : null;
+    }
+
+    /** 提取模板里「键: 占位」清单——占位符必须挂在 JSON 键名后（正则找 "xxx": "<标记:...>"）。 */
+    static List<String> placeholders(String text, String marker) {
+        List<String> out = new ArrayList<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"([A-Za-z0-9_.]+)\"\\s*:\\s*\"(" + java.util.regex.Pattern.quote(marker) + "[^\"]*)\"")
+                .matcher(text);
+        while (m.find()) out.add(m.group(1) + " = " + m.group(2));
+        return out;
+    }
+
+    private static int boardCmd(String profilePath, String runDirStr) throws Exception {        if (profilePath == null || runDirStr == null) {
             System.err.println("用法: board --profile <p.json> --runDir <runs/<runId>>");
             return 2;
         }
@@ -1014,6 +1162,9 @@ public final class Main {
                                                                   --skip 的阶段名先校验存在性，写错即退出码 2（不静默忽略）
                                                                   --continue 自动续跑同配置未完成 run（profileSha 指纹匹配）
                                                                   --fresh 声明确认全新跑（存在未完成 run 时不打横幅）
+                  prodline template --flow <novel-adapt|...> --out <项目侧profile>.json
+                                                 从标准模板生成项目配置副本（固定项已默认配好，
+                                                                    占位项自动列成待填清单；目标已存在则拒绝覆盖）
                   prodline verify --profile <p.json> --runDir <runs/<runId>>
                                                                   交付前总闸：台账证据链 + 逐 stage 结论 + 门禁结论复核
                                                                   全部通过=0；有异常/非 PASS/无结论/覆盖式通过=1

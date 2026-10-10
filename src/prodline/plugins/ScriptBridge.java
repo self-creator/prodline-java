@@ -52,12 +52,12 @@ final class ScriptBridge {
             switch (kind) {
                 case "s" -> {
                     String v = str(args, key, null);
-                    if (v != null && !v.isEmpty()) { c.add(flag); c.add(v); }
+                    if (v != null && !v.isEmpty()) addFlagValue(c, flag, v);
                 }
                 case "r" -> {
                     // 必填字符串（非空即可，未必是文件路径）
                     String v = str(args, key, null);
-                    if (v != null && !v.isEmpty()) { c.add(flag); c.add(v); }
+                    if (v != null && !v.isEmpty()) addFlagValue(c, flag, v);
                 }
                 case "R" -> {
                     // 必填且必须是已存在的文件（缺料不跑，跑了也是假结论）
@@ -69,10 +69,10 @@ final class ScriptBridge {
                     if (!Files.isRegularFile(Path.of(v))) {
                         throw new IllegalArgumentException(key + " 不是已存在的文件：" + v);
                     }
-                    c.add(flag); c.add(v);
+                    addFlagValue(c, flag, v);
                 }
                 // S = 带缺省的字符串：有传值就用传值，没传才用缺省（写反会造成"传了也不生效"）
-                case "S" -> { c.add(flag); c.add(str(args, key, def)); }
+                case "S" -> addFlagValue(c, flag, str(args, key, def));
                 case "i" -> {
                     // ★ 2026-10-04：旧写法 `v > 0 才传` 把 **0 与负数静默丢弃**——
                     //   `vshift: 0`（明确要求不补偿）不传 ⇒ 脚本用自带缺省，判据被换掉而报告不留痕。
@@ -126,6 +126,18 @@ final class ScriptBridge {
         }
         for (Object o : Json.arrOr(args, "extraArgs")) c.add(String.valueOf(o));
         return c;
+    }
+
+    /**
+     * 挂「旗标 + 值」。★ 2026-10-09：值以 - 开头时（如 --lowvram,--novram,--cpu 这类
+     * 旗标清单作为值），两段式 argv 会被 argparse 当成另一个选项而报
+     * expected one argument（exit 2）——子进程内炸，引擎侧只看到门禁莫名 FAIL。
+     * 改用「旗标=值」等号形式，argparse 原生支持；不以 - 开头的值维持两段式不变
+     * （存量脚本全部不受影响——此前没有任何脚本收到过 - 开头的值）。
+     */
+    private static void addFlagValue(List<String> c, String flag, String v) {
+        if (v != null && v.startsWith("-")) { c.add(flag + "=" + v); }
+        else { c.add(flag); c.add(v); }
     }
 
     /**

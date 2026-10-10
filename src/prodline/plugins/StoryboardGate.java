@@ -103,9 +103,15 @@ public final class StoryboardGate {
         // 三态不许塌缩：有（核验过）/ 没有（判据不适用，显式写出）/ 查不了（缺配置或读不了 → FAIL）。
         // 旧实现把"没配目录"整块跳过仍报 PASS，读者会以为"素材实存"这条核心判据已经验过；
         // 与同文件"戳不可读 → FAIL"（见文件末尾 md5 的 B9 注释）标准也不一致。
-        String charsDir = Json.strOr(args, "charsDir", null);
-        String scenesDir = Json.strOr(args, "scenesDir", null);
-        if (charsDir == null || charsDir.isBlank()) {
+        // 2026-10-09 加 assetCheck=false：创作前置阶段（web 小说直通）素材还没产，显式跳过
+        // 并记 SKIPPED——不冒充已核验；用户确认后进入素材环节仍要过全量 G0。
+        boolean assetCheck = Json.boolOr(args, "assetCheck", true);
+        String charsDir = assetCheck ? Json.strOr(args, "charsDir", null) : null;
+        String scenesDir = assetCheck ? Json.strOr(args, "scenesDir", null) : null;
+        if (!assetCheck) {
+            out.put("charsAssetCheck", "SKIPPED（创作前置阶段 assetCheck=false：素材未产，确认后进素材环节再全量核）");
+            out.put("sceneCheck", "SKIPPED（同上）");
+        } else if (charsDir == null || charsDir.isBlank()) {
             errors.add("charsDir 未配置：角色卡实存判据无法执行（缺配置 ≠ 已核验；这是 G0 四条核心判据之一）");
         } else if (!chars.isEmpty()) {
             Path cd = Path.of(charsDir);
@@ -128,7 +134,9 @@ public final class StoryboardGate {
         }
         List<String> scenes = new ArrayList<>();
         for (Object o : Json.arrOr(sb, "scenes")) scenes.add(String.valueOf(o));
-        if (scenes.isEmpty()) {
+        if (!assetCheck) {
+            /* assetCheck=false：已在上方显式记 SKIPPED，场景实存判据一并跳过 */
+        } else if (scenes.isEmpty()) {
             out.put("sceneCheck", "N/A（分镜未声明 scenes：无场景图可核，不等于「已核验」）");
         } else if (scenesDir == null || scenesDir.isBlank()) {
             errors.add("scenesDir 未配置：场景库实存判据无法执行（分镜已声明 " + scenes.size() + " 个场景）");
@@ -150,10 +158,19 @@ public final class StoryboardGate {
                 }
             }
         }
-        out.put("charsAssetCheck", chars.isEmpty() ? "N/A（分镜未声明 chars）"
-                : (charsDir == null || charsDir.isBlank() ? "UNVERIFIED（charsDir 未配置）" : "checked"));
-        out.put("sceneAssetCheck", scenes.isEmpty() ? "N/A（未声明 scenes）"
-                : (scenesDir == null || scenesDir.isBlank() ? "UNVERIFIED（scenesDir 未配置）" : "checked"));
+        if (!assetCheck) {
+            /* 已在上方显式记 SKIPPED，不覆盖 */
+        } else {
+            out.put("charsAssetCheck", chars.isEmpty() ? "N/A（分镜未声明 chars）"
+                    : (charsDir == null || charsDir.isBlank() ? "UNVERIFIED（charsDir 未配置）" : "checked"));
+        }
+        if (!assetCheck) {
+            /* 已在上方显式记 SKIPPED，不覆盖 */
+        } else if (scenes.isEmpty()) {
+            out.put("sceneAssetCheck", "N/A（未声明 scenes）");
+        } else {
+            out.put("sceneAssetCheck", scenesDir == null || scenesDir.isBlank() ? "UNVERIFIED（scenesDir 未配置）" : "checked");
+        }
 
         out.put("shots", i);
         out.put("chars", chars.size());

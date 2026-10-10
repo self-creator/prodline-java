@@ -227,6 +227,11 @@ public final class H3NativePlugin implements Capability {
         //   保持 EP01 现有输出不变；项目侧在 profile 显式开启（useStyleLock/injectVocab）后才注入。
         boolean useStyleLock = Boolean.parseBoolean(String.valueOf(args.getOrDefault("useStyleLock", "false")));
         boolean injectVocab = Boolean.parseBoolean(String.valueOf(args.getOrDefault("injectVocab", "false")));
+        // ★ 台词进 prompt（2026-10-09 用户拍板）：分镜 lines 同时是 shotAccept 验收的预期
+        //   台词（ASR 对账真值），生成期却不让模型知道 → H3 即兴发声，验收必挂
+        //   （15s 验证片三镜 ASR 全幻觉乱码，相似度 0.067/0.00）。默认开；
+        //   injectLines=false 显式关（无 lines 字段的存量分镜零影响）。
+        boolean injectLines = !"false".equalsIgnoreCase(String.valueOf(args.getOrDefault("injectLines", "true")));
         String styleLockText = useStyleLock ? loadStyleLock(Json.strOr(args, "styleLockPath", "")) : "";
         String vocabText = injectVocab ? loadVocab(Json.strOr(args, "vocabPath", ""),
                 Json.strOr(args, "vocabCats", "")) : "";
@@ -271,6 +276,26 @@ public final class H3NativePlugin implements Capability {
             String prompt = style.isEmpty() ? visual : style + "。" + visual;
             if (!styleLockText.isEmpty()) prompt = prompt + "，" + styleLockText;
             if (!vocabText.isEmpty()) prompt = prompt + "，" + vocabText;
+            // ★ 台词注入（见循环外 injectLines 注释）：格式「台词（须逐字说出）：“…”“…”」。
+            //   中文引号“…”避开模板 JSON 的 ASCII 双引号转义纠缠；多行台词依序拼接，
+            //   音色分配仍由 H3 按画面自行决定（声音条件单说话人，audioRef 只锚一人）。
+            if (injectLines) {
+                List<Object> shotLines = Json.arrOr(shot, "lines");
+                if (!shotLines.isEmpty()) {
+                    StringBuilder withLines = new StringBuilder(prompt).append("。台词（须逐字说出）：");
+                    for (Object l : shotLines) {
+                        String line = String.valueOf(l).trim();
+                        if (!line.isEmpty()) withLines.append('“').append(line).append('”');
+                    }
+                    prompt = withLines.toString();
+                } else {
+                    // ★ 无台词镜必须显式说"无对白"（2026-10-09 实锤）：H3 是音画联合生成，
+                    //   prompt 没有台词约束时会即兴编对白。注意措辞只禁"对白"，不禁动作声——
+                    //   憋笑/惊呼这类画面动作要求的发声是表演的一部分（verify15 镜 2 何五
+                    //   憋笑镜的"含糊人声"实为分镜要求的憋笑声，属正常）。
+                    prompt = prompt + "。本镜无台词：角色不说话，不要任何对白；随画面的动作声（如笑声、惊呼、喘息）正常保留";
+                }
+            }
 
             // ② 参考图：逐镜硬指定 > 出场角色（按 {key} 判）> 场景 > 兜底
             String shotKey = Json.strOr(shot, "shot_id", String.valueOf(id));

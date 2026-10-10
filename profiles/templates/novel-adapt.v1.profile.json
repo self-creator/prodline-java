@@ -1,0 +1,54 @@
+{
+  "_schema": "prodline-java/profile-template/v1",
+  "_note": "标准流 novel-adapt/v1 的 profile 配置模板（2026-10-09 定）。使用：prodline template --flow novel-adapt --out <项目侧路径>.json，然后把全部 <必填:...> 占位换成真实值，用 prodline doctor --profile 校验（MISS=未填/路径不对），最后 --dry-run 验 18 阶段解析、run --fresh 实跑。固定项已默认配好（boot 门禁三件套走 drama 插件缺省机判：--disable-mmap --disable-fast-disk --high-ram；口型解释器 gatePython=LatentSync venv——insightface 装在那里、ComfyUI venv 没有；验收阈值 whisper base/相似度 0.4/口型 ±1 帧走 shot_accept 缺省）。无台词镜自动豁免台词校验（SKIP）。必填项清单与填法详见 profiles/templates/README.md。",
+  "flow": {
+    "name": "novel-adapt",
+    "version": "v1",
+    "mount": ["g4"],
+    "args": {
+      "gen": {
+        "prefix": "<必填:产物前缀，含 ComfyUI output 下的子目录，如 ep01/e01_s；产物命名=前缀+两位镜号+后缀>",
+        "seedBase": "<必填:整数种子基，每镜实际 seed=seedBase*100+镜号；重摇某镜就整体换新>",
+        "refMap": "<必填:JSON 对象，键=分镜 shot_id（如 v15-01/ep01-03），值=ComfyUI input 目录下参考图相对路径>"
+      }
+    }
+  },
+  "paths": {
+    "projectRoot": "<必填:项目根目录>",
+    "novelEvents": "<必填:事件图谱 JSON（模块一产出），路径>",
+    "storyboard": "<必填:分镜表 JSON 路径（shots[].id/shot_id/visual/lines/frames/refs_all）>",
+    "charCardDir": "<必填:角色卡目录（g0 锚点校验用）>",
+    "sceneLibDir": "<必填:场景库目录>",
+    "h3Template": "<必填:H3 工作流模板 JSON 路径（$PROMPT/$SEED/$REF_IMAGE/$PREFIX 两段式占位）>",
+    "comfyUrl": "http://127.0.0.1:8188",
+    "comfyOutputDir": "<必填:ComfyUI output 绝对路径（产物判重/收产物用）>",
+    "python": "<按本机改:跑门禁/ASR 的解释器，默认 ComfyUI venv python>",
+    "ffmpeg": "<按本机改:ffmpeg.exe 绝对路径>",
+    "clipsDir": "<必填:镜产物目录（通常= comfyOutputDir 下的子目录）>",
+    "clipPrefix": "<必填:与 flow.args.gen.prefix 的最后一段一致（如 prefix=ep01/e01_s 则填 e01_s）>",
+    "clipSuffix": "_00001.mp4",
+    "audioSuffix": "_00001-audio.mp4",
+    "qcScript": "<必填:逐帧监测脚本路径（_qc_frames.py，项目侧或共享 _qc 目录）>",
+    "qcJson": "<必填:逐帧监测结果 JSON 落点（建议 _delivery/qc.json）>",
+    "mixAudioScript": "<必填:音轨搬运脚本路径（_mix_audio_from_edl.py）>",
+    "edl": "<必填:剪辑单 JSON 路径（clips:[{shot:1},...] 镜号引用）>",
+    "mixedAudio": "<必填:拼好的整条音轨落点（建议 _delivery/xxx_mixed.m4a）>",
+    "assembledRaw": "<必填:合片母版落点（576x1024@24fps，建议 _delivery/xxx_assembled_raw.mp4）>",
+    "upscaleScript": "D:/project/code/prodline-capability/plugins/upscale/upscale.py",
+    "upscaleProvider": "comfy",
+    "upscalePluginsDir": "D:/project/code/prodline-capability/plugins/upscale",
+    "assembledSr": "<必填:超分后落点（建议 _delivery/xxx_assembled_sr.mp4）>",
+    "expectedFinal": "<必填:交付版落点（1080x1920@30fps，建议 _delivery/xxx_交付版_1080.mp4）>",
+    "expectResolution": "1080x1920",
+    "charRefsDir": "<必填:ComfyUI input 下参考图目录（角色定妆/场景图所在）>",
+    "gateScript": "D:/project/code/prodline-capability/plugins/qc-gate/gate_lipsync.py",
+    "gatePython": "D:/soft/LatentSync/.venv/Scripts/python.exe",
+    "acceptWork": "<必填:验收中间产物目录（建议 _accept_tmp；含中文没关系——门禁已做 Unicode 写盘校验）>",
+    "acceptJson": "<必填:分镜验收单 JSON 落点（建议 _delivery/分镜验收单.json）>",
+    "acceptMd": "<必填:分镜验收单 MD 落点（建议 _delivery/分镜验收单.md）>",
+    "subtitleTimeline": "<必填:字幕时间轴 JSON 落点（建议 _delivery/xxx_subtitle_timeline.json）>",
+    "subtitleSrt": "<必填:SRT 落点（建议 _delivery/xxx_subtitle.srt）>",
+    "expectedFinalSubtitled": "<必填:字幕版成片落点（建议 _delivery/xxx_交付版_1080_字幕版.mp4）>"
+  },
+  "runsDir": "runs"
+}

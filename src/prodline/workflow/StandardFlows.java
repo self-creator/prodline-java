@@ -265,9 +265,32 @@ public final class StandardFlows {
      */
     @SuppressWarnings("unchecked")
     public static List<Object> inject(Template t, Map<String, Object> overrides) {
+        return inject(t, overrides, null);
+    }
+
+    /**
+     * 按需挂载注入（2026-10-09 补，15 秒验证片 dry-run 实锤的引擎漏洞）：
+     * extendAllow 的扩展阶段（review/g4/archive 等）此前**无条件全量注入**，其 args 里的
+     * @paths 引用（reviewFile/finalOutDir…）即使项目根本不挂载该阶段也被强制解析——
+     * 没绑定就当场炸，「可选挂载」只有注释没有机制。novel-adapt/v1 与 novel-writing/v1
+     * 是最先带非空 extendAllow 的标准流，第一次实跑就打中。
+     *
+     * 语义：mount=null ⇒ 全注入（旧行为，T44 lint 与既有 profile 不变）；
+     *       mount 非 null ⇒ 只注入 required ∪ mount（挂载声明 = profile.flow.mount 数组，阶段 id）。
+     * required 恒注入（R1 兜底）；mount 里写错 id 无害（查无此阶段=没挂）；
+     * 扩展阶段 waits 只引 required/彼此（现三条流均满足），删除未挂载阶段不会产生悬空等待。
+     */
+    @SuppressWarnings("unchecked")
+    public static List<Object> inject(Template t, Map<String, Object> overrides, java.util.Collection<String> mount) {
+        java.util.Set<String> keep = null;
+        if (mount != null) {
+            keep = new LinkedHashSet<>(t.required());
+            keep.addAll(mount);
+        }
         List<Object> out = new ArrayList<>();
         for (Object o : t.stages()) {
             Map<String, Object> src = (Map<String, Object>) o;
+            if (keep != null && !keep.contains(Json.str(src, "id"))) continue;
             Map<String, Object> c = new LinkedHashMap<>(copyDeep(src));
             Map<String, Object> patch = null;
             if (overrides != null && overrides.get(Json.str(src, "id")) instanceof Map<?, ?> pm) patch = (Map<String, Object>) pm;

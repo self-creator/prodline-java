@@ -1,19 +1,27 @@
 {
  "_schema": "prodline-java/flow-template/v1",
- "_note": "标准编排资产（系统侧，受仓库管控）：『模块二 小说→成片』（单集）。从模块一（novel-writing.v1）的收官交接物——章节事件图谱——出发：交接物齐备→分镜事件溯源核验→G0 分镜门禁→出片→时长门禁→混音→音频门禁→成片→成片门禁。可选挂 reviewer 回路（成片指纹签核，借鉴 Toonflow）。项目只能引用本流并填 paths，不得改写结构。",
+ "_note": "标准编排资产（系统侧，受仓库管控）：『模块二 小说→成片』（单集）。2026-10-09 修订：出片半场整体对齐 drama-episode-refs-full/v1 的 H3 原生链——原 gen=v41.gen（纯文生视频、不建 LoadImage、不喂定妆照）、g1 fps=16（v41 遗留帧率）、audio/g2=v41.audio+gates.audioSegments（nar/dlg TTS 分段音频，H3 原生链无此物）、缺 upscale→normalize→srcheck（H3 原生产物 576x1024@24fps 不过超分/插帧永远达不到 1080x1920@30fps≥5500kbps 交付规格）——这四处是『标准流』与当前生产标准的脱节漏洞，本次 15 秒验证片实测走流程时补齐。模块二特有三道前门（source 交接物齐备 / graph 分镜事件溯源 / g0 分镜前置门禁）全部保留；扩展位 review（成片指纹签核）/g4（参考图台账）/archive 不变。",
  "name": "novel-adapt",
  "version": "v1",
- "title": "小说→成片（单集）：事件图谱交接→分镜溯源→G0→出片→G1→混音→G2→装配→G3；可选 review/g4/归档",
+ "title": "小说→成片（单集）：事件图谱交接→分镜溯源→G0→boot内存门禁→配置预检→H3原生出片→G1→分镜验收单（台词+口型）→逐帧QC→搬运H3场景音对白→合片→整片超分→规整→空放大验收→字幕→烧录→交付门禁；可选 review/g4/归档",
  "required": [
   "source",
   "graph",
   "g0",
+  "boot",
+  "preflight",
   "gen",
   "g1",
-  "audio",
-  "g2",
-  "final",
-  "g3"
+  "accept",
+  "qc",
+  "muxaudio",
+  "assemble",
+  "upscale",
+  "normalize",
+  "srcheck",
+  "subtitle",
+  "burn",
+  "final"
  ],
  "extendAllow": [
   "review",
@@ -57,90 +65,304 @@
     "scenesDir": "@paths.sceneLibDir",
     "requireVisualBasis": true
    },
-   "_note": "G0 分镜前置门禁：锚点齐备＋visualBasis／角色卡／场景图实存＋参考图槽位逐张核验——不烧卡先拦。",
+   "_note": "G0 分镜前置门禁：锚点齐备＋visualBasis／角色卡／场景图实存＋参考图槽位逐张核验——不烧卡先拦。chars 键与角色卡目录文件词干全等（hasAsset），无定妆图的角色不得混进 chars（prompt 描述可出场，锚点必须真实）。",
    "waits": [
     "stage.graph.done"
    ]
   },
   {
-   "id": "gen",
-   "action": "v41.gen",
+   "id": "boot",
+   "action": "drama.comfyBootCheck",
    "args": {
-    "start": 1
+    "python": "@paths.python",
+    "port": 8188,
+    "forbidFlags": "--lowvram,--novram,--cpu"
    },
+   "_note": "ComfyUI 启动参数必选项门禁（2026-10-09 用户指令『minimax 没有把内存最大化利用，做成必选项』；当晚二修：大内存杠杆三件套必填）：gen 前查监听进程命令行（按参数列表精确元素匹配）——禁 --lowvram（64GB 内存机正解是 NORMAL_VRAM + async weight offloading + pinned memory；lowvram 强制分块流式换载，H3 单镜慢数倍）、必含三件套 --disable-mmap --disable-fast-disk --high-ram（README §大内存杠杆源码实证：缺后两者时 comfy/ops.py handle_pin 跳过 pin_memory 分支（本机 NVMe 被自动判 fast_disk=True）、权重退回 disk-backed offload，实测 25.45GB 缺参 vs 42.9GB 三件套齐≈80% RAM）。requireFlags/forbidFlags 不在此显式传——走 drama 插件缺省（单一事实源，升级只改一处）；32GB 低配机确需降级时经 profile 的 flow.args.boot.requireFlags/forbidFlags 显式留痕——显式降级优于静默违规。",
    "waits": [
     "stage.g0.done"
+   ]
+  },
+  {
+   "id": "preflight",
+   "action": "drama.genPreflight",
+   "args": {
+    "python": "@paths.python",
+    "template": "@paths.h3Template",
+    "videoSuffix": "@paths.clipSuffix",
+    "audioSuffix": "@paths.audioSuffix"
+   },
+   "_note": "分镜制作前配置预检（2026-10-09 用户指令『分镜开始制作之前一定要验证配置是否正确』）：模板占位替换后可解析 + 必需变量在位 + 音频真实生成并接入视频容器（无声母版/带音轨版双版本约定真实生效，防『只出哑片』）+ 双版本后缀非空且不同名（防 muxaudio 拼错轨）。内存最大化启动参数由 boot 阶段负责，本门禁不重复检。fail-closed：不带病烧卡。",
+   "waits": [
+    "stage.boot.done"
+   ]
+  },
+  {
+   "id": "gen",
+   "action": "h3native.generateBatch",
+   "args": {
+    "comfyUrl": "@paths.comfyUrl",
+    "templatePath": "@paths.h3Template",
+    "storyboard": "@paths.storyboard",
+    "outputDir": "@paths.comfyOutputDir",
+    "width": 576,
+    "height": 1024,
+    "skipExisting": true,
+    "skipMinBytes": 500000,
+    "timeoutSec": 3600,
+    "pollSec": 20,
+    "injectLines": true,
+    "requireVars": [
+     "WIDTH",
+     "HEIGHT",
+     "LENGTH"
+    ]
+   },
+   "_note": "H3 原生批量出片（实测产物 576x1024@24fps，主文件无音轨、音轨在 -audio.mp4）。refMap/propRefMap/propRefMap2/propTemplatePath(3)/audioRefMap/prefix/seedBase/only 由 profile 经 flow.args.gen 注入；模板按本轮实际挂几张参考图自动选 1ref/2ref/3ref。skipExisting 复用已产片段（断电续传）。injectLines=true（2026-10-09 用户拍板）：分镜 lines 台词逐字注入 prompt——生成期就让 H3 按词发声+配口型，否则台词/口型验收必挂（H3 即兴发声，ASR 对不上）。模板里的 $WIDTH/$HEIGHT/$LENGTH/$SEED/$PREFIX 等是裸占位符（非合法 JSON），由 h3native 插件『字符串替换→再解析』两段式处理——外部工具直接 json.load 会报错，属模板格式约定，不是文件损坏。",
+   "waits": [
+    "stage.preflight.done"
    ]
   },
   {
    "id": "g1",
    "action": "gates.shotDurations",
    "args": {
-    "shotsDir": "@paths.shotsDir",
-    "shotsPrefix": "@paths.shotPrefix",
-    "shotsSuffix": "@paths.shotSuffix",
+    "shotsDir": "@paths.clipsDir",
+    "shotsPrefix": "@paths.clipPrefix",
+    "shotsSuffix": "@paths.clipSuffix",
     "storyboard": "@paths.storyboard",
-    "fps": 16
+    "fps": 24
    },
-   "_note": "G1 时长门禁：单镜时长偏差超阈值即拦。",
+   "_note": "G1 时长门禁：单镜实测时长 vs storyboard.frames/fps（H3 原生 24fps，修订前误用 v41 的 16fps 口径）。片段定位与 qc/muxaudio/assemble 共用同一套 clipsDir/clipPrefix/clipSuffix 键，不再另设 shots* 别名。",
    "waits": [
     "stage.gen.done"
    ]
   },
   {
-   "id": "audio",
-   "action": "v41.audio",
-   "args": {},
+   "id": "accept",
+   "action": "drama.shotAccept",
+   "args": {
+    "python": "@paths.python",
+    "storyboard": "@paths.storyboard",
+    "clipsDir": "@paths.clipsDir",
+    "prefix": "@paths.clipPrefix",
+    "audioSuffix": "@paths.audioSuffix",
+    "gateScript": "@paths.gateScript",
+    "gatePython": "@paths.gatePython",
+    "work": "@paths.acceptWork",
+    "outJson": "@paths.acceptJson",
+    "outMd": "@paths.acceptMd",
+    "outTimeline": "@paths.subtitleTimeline"
+   },
+   "_note": "分镜验收单（2026-10-09 用户指令『验收单包括台词与配音是否相同、口型与配音是否匹配』）：①台词一致性=whisper ASR 转写镜音轨 vs 分镜 lines 预期台词归一化相似度（无台词镜查 ASR 出字数）；②口型匹配=qc-gate/gate_lipsync（SyncNet 系 offset 帧偏移+脸帧占比，LSE-C/D 记录），解释器 gatePython（insightface 在 LatentSync venv）。副产物=ASR 分段+镜起始偏移的字幕时间轴（subtitle 阶段契约）。fail-fast：验收不过挡在合片/超分前，不白烧 GPU；字幕阶段在验收之后，不合格自然不出字幕。",
    "waits": [
     "stage.g1.done"
    ]
   },
   {
-   "id": "g2",
-   "action": "gates.audioSegments",
+   "id": "qc",
+   "action": "exec.run",
    "args": {
-    "audioDir": "@paths.audioDir",
-    "segments": [
-     {
-      "prefix": "nar",
-      "suffix": ".mp3"
-     },
-     {
-      "prefix": "dlg",
-      "suffix": ".mp3"
-     }
+    "cmd": [
+     "@paths.python",
+     "@paths.qcScript",
+     "--dir",
+     "@paths.clipsDir",
+     "--prefix",
+     "@paths.clipPrefix",
+     "--suffix",
+     "@paths.clipSuffix",
+     "--out",
+     "@paths.qcJson"
     ],
-    "expectedCount": 0,
-    "freshMinutes": 720,
-    "requireTag": false,
-    "runTag": "@paths.runTag"
+    "timeoutSec": 600,
+    "expectExists": [
+     "@paths.qcJson"
+    ]
    },
-   "_note": "音频段门禁：expectedCount=0（只查存在与新鲜度），精确对账由项目侧 flow.args.g2.expectedCount 覆盖（字面量）。",
+   "_note": "逐帧监测（用户定义的『第一集做完了要做逐帧监测』落地，与 refs-full 流同源）：gen 之后、合片/超分之前，逐镜查黑帧/静帧/冻结——坏镜即 FAIL 挡在合片前（不白烧超分 GPU）。脚本为项目侧通用件（纯路径入参）。",
    "waits": [
-    "stage.audio.done"
+    "stage.accept.done"
+   ]
+  },
+  {
+   "id": "muxaudio",
+   "action": "exec.run",
+   "args": {
+    "cmd": [
+     "@paths.python",
+     "@paths.mixAudioScript",
+     "--edl",
+     "@paths.edl",
+     "--dir",
+     "@paths.clipsDir",
+     "--prefix",
+     "@paths.clipPrefix",
+     "--audio-suffix",
+     "@paths.audioSuffix",
+     "--ffmpeg",
+     "@paths.ffmpeg",
+     "--out",
+     "@paths.mixedAudio"
+    ],
+    "timeoutSec": 600,
+    "expectExists": [
+     "@paths.mixedAudio"
+    ]
+   },
+   "_note": "搬运 H3 已出的『场景音+对白』（修订说明：本流此前绑 v41.audio+gates.audioSegments 的 nar/dlg TTS 分段口径，与 H3 原生链音频工作流完全脱节——H3 的声音是生成时自带的，分散在各镜 -audio.mp4 音轨，无 TTS 分段可查）。按剪辑单 ffmpeg concat 抽取拼接成单音轨（aac copy 零重编码、零语音操作——用户明确『不做任何语音操作』）。edit.assemble 原生硬要求单个音轨文件，故合片前必须先拼好。成片装配口径（2026-10-09 用户定）：主路=带环境音与对白的镜音轨版（-audio.mp4）接成片——画面取无声母版、音轨取镜音版拼整条 mux 回成片（与直接拼带音轨版结果等价，且音轨规格/时间戳更稳）；兜底=某镜缺带音轨版时，用该镜无声母版+声音合成（TTS）补轨（当前未实装，缺料由 expectExists 与脚本 fail-closed 拦下交人工决策）。",
+   "waits": [
+    "stage.qc.done"
+   ]
+  },
+  {
+   "id": "assemble",
+   "action": "edit.assemble",
+   "args": {
+    "edl": "@paths.edl",
+    "clipsDir": "@paths.clipsDir",
+    "clipPrefix": "@paths.clipPrefix",
+    "clipSuffix": "@paths.clipSuffix",
+    "audio": "@paths.mixedAudio",
+    "ffmpeg": "@paths.ffmpeg",
+    "out": "@paths.assembledRaw"
+   },
+   "_note": "按剪辑单重编码拼接视频（strip 各镜音轨，仅拼画面）→ 再把 muxaudio 拼好的整条音轨 mux 上去 → assembledRaw（576x1024@24fps，含音轨）。合片在超分之前（用户纠偏②『生成→逐帧监测→合片→整片超分』顺序）。",
+   "waits": [
+    "stage.muxaudio.done"
+   ]
+  },
+  {
+   "id": "upscale",
+   "action": "exec.run",
+   "args": {
+    "cmd": [
+     "@paths.python",
+     "@paths.upscaleScript",
+     "--in",
+     "@paths.assembledRaw",
+     "--out",
+     "@paths.assembledSr",
+     "--scale",
+     "4",
+     "--tile",
+     "512"
+    ],
+    "env": [
+     "UPSCALE_PROVIDER=@paths.upscaleProvider"
+    ],
+    "timeoutSec": 7200,
+    "expectExists": [
+     "@paths.assembledSr"
+    ]
+   },
+   "_note": "整片超分（comfy RealESRGAN，目标分辨率 UPSCALE_COMFY_W/H 缺省 1080x1920）：视频进视频出一步到 1080x1920@24fps（保留源帧率）。整片一次性，禁止单镜超分（纠偏②）。comfy 臂不保留音轨，音轨在 normalize 阶段从 assembledRaw 重新 mux。本段与 normalize/srcheck 为本次修订新增——修订前标准流从合片直跳交付门禁，768x1344/576x1024 的原生分辨率达不到交付规格。",
+   "waits": [
+    "stage.assemble.done"
+   ]
+  },
+  {
+   "id": "normalize",
+   "action": "exec.run",
+   "args": {
+    "cmd": [
+     "@paths.ffmpeg",
+     "-y",
+     "-i",
+     "@paths.assembledSr",
+     "-i",
+     "@paths.assembledRaw",
+     "-filter_complex",
+     "[0:v]fps=30[v]",
+     "-map",
+     "[v]",
+     "-map",
+     "1:a",
+     "-c:v",
+     "libx264",
+     "-preset",
+     "medium",
+     "-b:v",
+     "8000k",
+     "-maxrate",
+     "12000k",
+     "-bufsize",
+     "16000k",
+     "-pix_fmt",
+     "yuv420p",
+     "-c:a",
+     "aac",
+     "-b:a",
+     "192k",
+     "-ar",
+     "48000",
+     "-ac",
+     "2",
+     "-movflags",
+     "+faststart",
+     "@paths.expectedFinal"
+    ],
+    "timeoutSec": 1200,
+    "expectExists": [
+     "@paths.expectedFinal"
+    ]
+   },
+   "_note": "规整（交付规格硬门槛，非优化）：视频帧率 24→30fps、码率≥5500kbps、并把 assembledRaw 的音轨 mux 回来 → 交付件 expectedFinal（1080x1920@30fps，含音轨）。音画总时长一致（都是各镜时长之和），交付门禁据此判音画对齐。",
+   "waits": [
+    "stage.upscale.done"
+   ]
+  },
+  {
+   "id": "srcheck",
+   "action": "upscale.srCheck",
+   "args": {
+    "raw": "@paths.assembledRaw",
+    "delivered": "@paths.expectedFinal",
+    "python": "@paths.python",
+    "pluginsDir": "@paths.upscalePluginsDir",
+    "projectRoot": "@paths.projectRoot",
+    "specW": 1080,
+    "specH": 1920,
+    "specFpsMin": 30,
+    "specKbpsMin": 5500
+   },
+   "_note": "空放大验收（沿用 trailer/v1 验收环节）：raw(576x1024) vs 交付件(1080x1920) 回缩 PSNR 统计比对——证明真 GAN 超分、非插值空放大；同时按 specW/H/FpsMin/KbpsMin 做规格体检。",
+   "waits": [
+    "stage.normalize.done"
+   ]
+  },
+  {
+   "id": "subtitle",
+   "action": "subtitle.build",
+   "args": {
+    "timeline": "@paths.subtitleTimeline",
+    "out": "@paths.subtitleSrt"
+   },
+   "_note": "字幕构建（2026-10-09 用户指令『分镜验收后要自己加字幕』）：时间轴取自 accept 阶段 ASR 分段+镜偏移（与音轨同源，显式传入不存在即 FAIL——时间轴只许这一来源），输出 SRT。",
+   "waits": [
+    "stage.srcheck.done"
+   ]
+  },
+  {
+   "id": "burn",
+   "action": "subtitle.burn",
+   "args": {
+    "video": "@paths.expectedFinal",
+    "srt": "@paths.subtitleSrt",
+    "out": "@paths.expectedFinalSubtitled",
+    "ffmpeg": "@paths.ffmpeg",
+    "crf": "16"
+   },
+   "_note": "字幕烧录到 1080 交付版（音频 -c:a copy 原样保留、不动混合轨）：crf=16 保码率——交付红线 ≥5500kbps，默认 19 的重编码会掉到红线以下。交付门禁改查字幕版 expectedFinalSubtitled。",
+   "waits": [
+    "stage.subtitle.done"
    ]
   },
   {
    "id": "final",
-   "action": "edit.assemble",
-   "args": {
-    "edl": "@paths.edl",
-    "clipsDir": "@paths.shotsDir",
-    "clipPrefix": "@paths.shotPrefix",
-    "clipSuffix": "@paths.shotSuffix",
-    "audio": "@paths.mixedAudio",
-    "ffmpeg": "@paths.ffmpeg",
-    "out": "@paths.expectedFinal"
-   },
-   "waits": [
-    "stage.g2.done"
-   ]
-  },
-  {
-   "id": "g3",
    "action": "gates.final",
    "args": {
-    "video": "@paths.expectedFinal",
+    "video": "@paths.expectedFinalSubtitled",
     "audio": "@paths.mixedAudio",
     "ffmpeg": "@paths.ffmpeg",
     "toleranceSec": 0.5,
@@ -149,9 +371,9 @@
     "charRefsDir": "@paths.charRefsDir",
     "requireWhisper": false
    },
-   "_note": "G3 成片门禁：音画差/分辨率/素材版本戳/whisper（默认关，项目侧开）。",
+   "_note": "G3 交付门禁：音画差/分辨率/素材版本戳/whisper（默认关，项目侧开）。audio 取 muxaudio 拼好的整音轨（H3 场景音+对白），与视频总时长一致。2026-10-09 起查对象=烧录字幕后的 expectedFinalSubtitled（验收→字幕→烧录→交付的闭环终点）。",
    "waits": [
-    "stage.final.done"
+    "stage.burn.done"
    ]
   },
   {
@@ -173,7 +395,7 @@
    },
    "_note": "reviewer 回路（借鉴 Toonflow 监督层）：成片指纹签核——reviewFile 的验收单记着成片 SHA-256，成片重出（regen）后凭据自动失效必须重审。这是『AI 产出未经人验收不得外发』的机判落点：挂上本阶段的项目，成片没有签核记录就过不了交付。",
    "waits": [
-    "stage.g3.done"
+    "stage.final.done"
    ]
   },
   {
@@ -197,7 +419,7 @@
     "name": "@paths.archiveVideoName"
    },
    "waits": [
-    "stage.g3.done"
+    "stage.final.done"
    ]
   },
   {

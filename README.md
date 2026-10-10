@@ -121,6 +121,14 @@ prodline board  --profile <p.json> --runDir <runsDir>/<runId>   # HTML 看板（
 - profile 未声明 flow 也未自带 stages → 拒跑并列出可用标准流（防「什么都没跑却像成功」）。
 - 编排本身也是能力，可被工作流调用：`flow.list / flow.resolve / flow.lint / flow.ready / flow.log`。
 
+### 资产边界（2026-10-09 定，用户规则）
+
+**除 `flows/` 里的标准流程外，项目自设计的工作流一律留在项目侧 `产线/_project_data/`，不允许提交到远程仓库。**
+
+- `flows/` 只放跨项目标准流（novel-writing / novel-plan / novel-adapt / drama-episode(±refs/-full/voice) / trailer / role-portrait）；判定标准 = 换项目即复用、`@paths` 全参数化、零项目专属硬编码。
+- 项目侧自定义流（哪怕只是给某一集硬写的逐镜编排）放项目侧 `产线/_project_data/`，随项目走；引擎 ③ 完全自定义形态（`--allow-adhoc`）就是为它们准备的，不进系统仓库。
+- 历史污染已清理：`flows/_deprecated/ep1-native.v1.json`（16 个 gen_NN 逐镜硬写、键名内嵌角色名）已于 be14a97 从远程移除；`_deprecated/` 机制保留但只允许放"曾经的标准流"，项目侧流一开始就不该进来。
+
 ## 运行治理层（引擎之上）
 
 三层各管一事：**服务守护**（scaffold.keeper 三件套＋infra.*，守护长跑 GPU 服务）→ **运行治理**（本节，把 run 进程当被管对象：登记/发现/续跑/重启）→ **引擎**（WorkflowEngine，只跑一次 run）。

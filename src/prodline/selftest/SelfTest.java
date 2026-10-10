@@ -8,6 +8,7 @@ import prodline.plugins.GatesPlugin;
 import prodline.util.Json;
 import prodline.workflow.Ledger;
 import prodline.workflow.RunRegistry;
+import prodline.workflow.StandardFlows;
 import prodline.workflow.WorkflowEngine;
 
 import java.nio.charset.StandardCharsets;
@@ -43,7 +44,7 @@ public final class SelfTest {
      * T21–T41 全没跑）。写死数字是一次**显式**的代价，换"少跑必然变红"；
      * 不一致时输出里会直接给出正确数字，照抄即可（零猜测成本）。
      */
-    private static final int EXPECTED_CHECKS = 147;   // 改断言后按输出提示同步改（T17 参考图槽位 +1、gates.pictureRefs 专项门禁 +1、T48 事件图谱与双模块 +12）
+    private static final int EXPECTED_CHECKS = 149;   // 改断言后按输出提示同步改（T17 参考图槽位 +1、gates.pictureRefs 专项门禁 +1、T48 事件图谱与双模块 +12、T48 扩展阶段按需挂载 +1、T49 标准模板 +1；2026-10-09 boot 必选项为既有断言的内容强化，不新增条数）
 
     /** 实际执行的断言条数（check 的"真值表"条数，不受早期 return 影响）。 */
     private static int executedChecks = 0;
@@ -100,6 +101,7 @@ public final class SelfTest {
             t45_runGovernance();
             t46_gpuIdleGuard();
             t48_eventGraphAndModules();
+            t49_profileTemplates();
         } catch (Exception e) {
             check("selftest 自身未捕获异常", false, prodline.util.Proc.stack(e));
         }
@@ -455,13 +457,48 @@ public final class SelfTest {
                     writing != null && writing.required().size() == 7 && writing.required().contains("events")
                             && writing.extendAllow().contains("uat"),
                     writing == null ? "未发现 novel-writing/v1" : String.valueOf(writing.required()));
-            check("T48 双模块: 模块二 novel-adapt/v1 在册（必经 9 阶段含 graph 溯源，可选 review 回路）",
-                    adapt != null && adapt.required().size() == 9 && adapt.required().contains("graph")
+            check("T48 双模块: 模块二 novel-adapt/v1 在册（2026-10-09 二次修订：必经 17 阶段 g0→boot 启动参数必选项→preflight 配置预检→gen→g1→accept 分镜验收单→qc→muxaudio→assemble→upscale→normalize→srcheck→subtitle→burn 字幕烧录→final，含 graph 溯源；可选 review 回路）",
+                    adapt != null && adapt.required().size() == 17 && adapt.required().contains("graph")
+                            && adapt.required().containsAll(List.of("preflight", "boot", "accept", "qc", "muxaudio",
+                                    "upscale", "normalize", "srcheck", "subtitle", "burn", "final"))
                             && adapt.extendAllow().containsAll(List.of("review", "g4", "archive", "archive_audio")),
                     adapt == null ? "未发现 novel-adapt/v1" : String.valueOf(adapt.required()));
+            // 2026-10-09 加：扩展阶段按需挂载（15 秒验证片 dry-run 实锤——未挂载的 review
+            // 也会被全量注入并强制解析 @paths.reviewFile，没绑就当场炸）
+            var mountedAdapt = StandardFlows.inject(adapt, Map.of(), List.of("g4"));
+            boolean noReview = mountedAdapt.stream().noneMatch(s ->
+                    s instanceof Map<?, ?> m2 && "review".equals(String.valueOf(m2.get("id"))));
+            check("T48 挂载: flow.mount=[g4] 只注入 required+g4=18 阶段（未挂载的 review/archive 不注入、不强制绑 paths）",
+                    adapt != null && mountedAdapt.size() == 18 && noReview, "mounted=" + mountedAdapt.size());
         } finally {
             // 临时目录留给系统清理（自检零依赖原则：不装不卸）
         }
+    }
+
+    /** T49：标准 profile 模板资产（profiles/templates）——模板在册、JSON 可解析、占位齐备。2026-10-09。 */
+    private static void t49_profileTemplates() throws Exception {
+        // 查找口径与 Main.findTemplate 一致：codeRoot 下 out/profiles/templates（build 拷入）→ src 侧 profiles/templates
+        Path tpl = null;
+        for (Path base : new Path[]{codeRoot().resolve("profiles/templates"),
+                codeRoot().getParent() == null ? null : codeRoot().getParent().resolve("profiles/templates")}) {
+            if (base != null && Files.isRegularFile(base.resolve("novel-adapt.v1.profile.json"))) { tpl = base.resolve("novel-adapt.v1.profile.json"); break; }
+        }
+        if (tpl == null) {
+            check("T49 模板: novel-adapt.v1.profile.json 在册（profiles/templates 随 build 拷入 out）", false,
+                    "两处都没找到：" + codeRoot().resolve("profiles/templates") + " 及源码侧");
+            return;
+        }
+        String text = Files.readString(tpl, java.nio.charset.StandardCharsets.UTF_8);
+        boolean hasFlow = text.contains("\"flow\"");
+        boolean hasSchema = text.contains("profile-template/v1");
+        int mustCount = text.split("<必填:", -1).length - 1;
+        int machineCount = text.split("<按本机改:", -1).length - 1;
+        java.util.Map<String, Object> parsed = null;
+        try { parsed = prodline.util.Json.parseObj(text); } catch (Exception ignore) { /* 解析失败由下方断言点名 */ }
+        check("T49 模板: 合法 JSON + 含 flow/_schema + 必填占位≥20 + 本机占位≥2（novel-adapt.v1）",
+                parsed != null && hasFlow && hasSchema && mustCount >= 20 && machineCount >= 2,
+                "parsed=" + (parsed != null) + " flow=" + hasFlow + " schema=" + hasSchema
+                        + " 必填=" + mustCount + " 本机=" + machineCount + "（" + tpl + "）");
     }
 
     private static void check(String name, boolean ok, String detail) {
