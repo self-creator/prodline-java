@@ -225,10 +225,25 @@ public final class Main {
         int bad = 0;
         System.out.println("── doctor ────────────────────────────");
         Map<String, Object> paths = Json.obj(profile, "paths");
+        // _outputs：本次 run 结束才会产生的产物路径清单（fail-closed 只约束"输入"，
+        // 输出在开跑前不存在是正常状态，不能计入不健康——否则 doctor 永远过不了首跑）。
+        java.util.Set<String> outputs = new java.util.HashSet<>();
+        Object outList = paths.get("_outputs");
+        if (outList instanceof Iterable<?> it) for (Object o : it) outputs.add(String.valueOf(o));
         for (var e : paths.entrySet()) {
+            if ("_outputs".equals(e.getKey())) continue;
             String v = String.valueOf(e.getValue());
             if (v.startsWith("http")) { // URL 不是文件路径
                 System.out.printf("  %-14s %-5s %s%n", e.getKey(), "URL", v);
+                continue;
+            }
+            if (outputs.contains(e.getKey())) { // 声明过的 run 产物：开跑前缺失是预期
+                System.out.printf("  %-14s %-5s %s%n", e.getKey(), "PENDING", v);
+                continue;
+            }
+            // 非路径标量（如 clipSuffix=_00001.mp4、expectResolution=1080x1920）：没有路径分隔符
+            if (!v.contains("/") && !v.contains("\\") && !v.matches("[A-Za-z]:.*")) {
+                System.out.printf("  %-14s %-5s %s%n", e.getKey(), "VAL", v);
                 continue;
             }
             Path p = Path.of(v);
