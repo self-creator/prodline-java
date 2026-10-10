@@ -16,7 +16,9 @@
   "upscale",
   "normalize",
   "srcheck",
-  "final"
+  "final",
+  "subtitle",
+  "burn"
  ],
  "extendAllow": [],
  "stages": [
@@ -154,6 +156,40 @@
    ]
   },
   {
+   "id": "accept",
+   "action": "drama.shotAccept",
+   "waits": [
+    "stage.qc.done"
+   ],
+   "args": {
+    "storyboard": "@paths.storyboard",
+    "clipsDir": "@paths.clipsDir",
+    "prefix": "@paths.clipPrefix",
+    "python": "@paths.python",
+    "gateScript": "@paths.gateScript",
+    "gatePython": "@paths.gatePython",
+    "work": "@paths.acceptWork",
+    "outJson": "@paths.acceptJson",
+    "outMd": "@paths.acceptMd",
+    "outTimeline": "@paths.acceptTimeline"
+   },
+   "_note": "台词 ASR 对账门（whisper vs 分镜 lines 真值；无台词镜验『不出声』）。放在超分前：台词错了别烧 100 分钟 GPU。"
+  },
+  {
+   "id": "lipsync",
+   "action": "qc.lipsync",
+   "waits": [
+    "stage.qc.done"
+   ],
+   "args": {
+    "dir": "@paths.clipsDir",
+    "suffix": "@paths.audioSuffix",
+    "python": "@paths.python",
+    "pluginsDir": "@paths.upscalePluginsDir"
+   },
+   "_note": "L4 口型门（逐镜，-audio 版音画齐全，CPU 不抢超分）。"
+  },
+  {
    "id": "assemble",
    "action": "edit.assemble",
    "args": {
@@ -213,7 +249,7 @@
      "-i",
      "@paths.assembledRaw",
      "-filter_complex",
-     "[0:v]fps=30[v]",
+     "[0:v]scale=1080:1920:flags=lanczos,fps=30[v]",
      "-map",
      "[v]",
      "-map",
@@ -264,7 +300,8 @@
     "specW": 1080,
     "specH": 1920,
     "specFpsMin": 30,
-    "specKbpsMin": 5500
+    "specKbpsMin": 5500,
+    "maxFrames": 1600
    },
    "_note": "空放大验收（沿用 trailer/v1 的验收环节）：raw(576x1024) vs 交付件(1080x1920) 回缩 PSNR 统计比对——证明真 GAN 超分、非插值空放大。同时按 specW/H/FpsMin/KbpsMin 做规格体检。是统计判据，非逐帧黑/静帧扫描。默认走规格体检（1080x1920/≥30fps/≥5500kbps）。",
    "waits": [
@@ -272,10 +309,41 @@
    ]
   },
   {
+   "id": "subtitle",
+   "action": "subtitle.build",
+   "args": {
+    "timeline": "@paths.subtitleTimeline",
+    "out": "@paths.subtitleSrt"
+   },
+   "_note": "字幕工序（对齐 novel-adapt）：timeline 与音轨同源（EP01=whisper 逐镜实测句窗+镜偏移）。",
+   "waits": [
+    "stage.srcheck.done"
+   ]
+  },
+  {
+   "id": "burn",
+   "action": "subtitle.burn",
+   "args": {
+    "video": "@paths.expectedFinal",
+    "srt": "@paths.subtitleSrt",
+    "out": "@paths.expectedFinalSubtitled",
+    "ffmpeg": "@paths.ffmpeg",
+    "fontName": "Microsoft YaHei",
+    "fontSize": 16,
+    "marginV": 80,
+    "outline": 2,
+    "preset": "medium",
+    "crf": "16"
+   },
+   "waits": [
+    "stage.subtitle.done"
+   ]
+  },
+  {
    "id": "final",
    "action": "gates.final",
    "args": {
-    "video": "@paths.expectedFinal",
+    "video": "@paths.expectedFinalSubtitled",
     "audio": "@paths.mixedAudio",
     "ffmpeg": "@paths.ffmpeg",
     "toleranceSec": 0.5,
@@ -285,7 +353,7 @@
    },
    "_note": "交付门禁：音画时长差≤0.5s、分辨率=1080x1920、素材版本戳（未配 expected 则 UNVERIFIED 不 FAIL）。字幕/whisper 未配记 UNVERIFIED（待后续补）。audio 取 muxaudio 拼好的整音轨（H3 场景音+对白），与视频总时长一致。",
    "waits": [
-    "stage.srcheck.done"
+    "stage.burn.done"
    ]
   }
  ],
